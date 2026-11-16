@@ -1406,3 +1406,35 @@ func TestEditorDeleteWordShortcut(t *testing.T) {
 		}
 	}
 }
+
+func TestEditorCollapseSelection(t *testing.T) {
+	tShaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	tEditor := new(Editor)
+	tEditor.SetText("hello brave world")
+	for n, tst := range []struct {
+		start, end int
+		name       key.Name
+		pos        int
+	}{
+		{6, 11, key.NameLeftArrow, 6},
+		{11, 6, key.NameLeftArrow, 6},
+		{6, 11, key.NameRightArrow, 11},
+		{11, 6, key.NameRightArrow, 11},
+	} {
+		tRouter := new(input.Router)
+		gtx := layout.Context{
+			Ops:         new(op.Ops),
+			Locale:      english,
+			Constraints: layout.Exact(image.Pt(100, 100)),
+			Source:      tRouter.Source(),
+		}
+		gtx.Execute(key.FocusCmd{Tag: tEditor})
+		tEditor.Layout(gtx, tShaper, font.Font{}, unit.Sp(10), op.CallOp{}, op.CallOp{})
+		tEditor.SetCaret(tst.start, tst.end)
+		tRouter.Queue(key.Event{Name: tst.name})
+		tEditor.Update(gtx)
+		if start, end := tEditor.Selection(); start != tst.pos || end != tst.pos {
+			t.Errorf("TestEditorCollapseSelection %d: Expected caret at %d, got (%d, %d)", n, tst.pos, start, end)
+		}
+	}
+}

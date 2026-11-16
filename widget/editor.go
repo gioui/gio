@@ -597,6 +597,8 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 	case key.NameLeftArrow:
 		if moveByWord {
 			e.text.MoveWord(-1*direction, selAct)
+		} else if selAct == selectionClear && e.text.SelectionLen() > 0 {
+			e.text.CollapseSelection(-direction)
 		} else {
 			if selAct == selectionClear {
 				e.text.ClearSelection()
@@ -606,6 +608,8 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 	case key.NameRightArrow:
 		if moveByWord {
 			e.text.MoveWord(1*direction, selAct)
+		} else if selAct == selectionClear && e.text.SelectionLen() > 0 {
+			e.text.CollapseSelection(direction)
 		} else {
 			if selAct == selectionClear {
 				e.text.ClearSelection()
