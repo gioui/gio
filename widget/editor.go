@@ -591,9 +591,17 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 			}
 		}
 	case key.NameUpArrow:
-		e.text.MoveLines(-1, selAct)
+		if e.SingleLine {
+			e.text.MoveTextStart(selAct)
+		} else {
+			e.text.MoveLines(-1, selAct)
+		}
 	case key.NameDownArrow:
-		e.text.MoveLines(+1, selAct)
+		if e.SingleLine {
+			e.text.MoveTextEnd(selAct)
+		} else {
+			e.text.MoveLines(+1, selAct)
+		}
 	case key.NameLeftArrow:
 		if moveByWord {
 			e.text.MoveWord(-1*direction, selAct)

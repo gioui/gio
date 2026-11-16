@@ -1438,3 +1438,34 @@ func TestEditorCollapseSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestEditorSingleLineUpDown(t *testing.T) {
+	tShaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	tEditor := &Editor{SingleLine: true}
+	tEditor.SetText("hello world")
+	for n, tst := range []struct {
+		key        key.Event
+		start, end int
+	}{
+		{key.Event{Name: key.NameUpArrow}, 0, 0},
+		{key.Event{Name: key.NameDownArrow}, 11, 11},
+		{key.Event{Name: key.NameUpArrow, Modifiers: key.ModShift}, 0, 5},
+		{key.Event{Name: key.NameDownArrow, Modifiers: key.ModShift}, 11, 5},
+	} {
+		tRouter := new(input.Router)
+		gtx := layout.Context{
+			Ops:         new(op.Ops),
+			Locale:      english,
+			Constraints: layout.Exact(image.Pt(100, 100)),
+			Source:      tRouter.Source(),
+		}
+		gtx.Execute(key.FocusCmd{Tag: tEditor})
+		tEditor.Layout(gtx, tShaper, font.Font{}, unit.Sp(10), op.CallOp{}, op.CallOp{})
+		tEditor.SetCaret(5, 5)
+		tRouter.Queue(tst.key)
+		tEditor.Update(gtx)
+		if start, end := tEditor.Selection(); start != tst.start || end != tst.end {
+			t.Errorf("TestEditorSingleLineUpDown %d: Expected (%d, %d), got (%d, %d)", n, tst.start, tst.end, start, end)
+		}
+	}
+}
