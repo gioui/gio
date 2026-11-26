@@ -1819,9 +1819,10 @@ func gio_onDataSourceSend(data unsafe.Pointer, source *C.struct_wl_data_source, 
 			content = []byte(passwordManagerHintValue)
 		}
 	}
+	f := os.NewFile(uintptr(fd), "clipboard")
 	go func() {
-		defer syscall.Close(int(fd))
-		syscall.Write(int(fd), content)
+		defer f.Close()
+		f.Write(content)
 	}()
 }
 
