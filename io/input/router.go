@@ -509,6 +509,16 @@ func (q *Router) processEvent(e event.Event, system bool) {
 	}
 }
 
+func mimeIntersection(source, target []string) []string {
+	var matched []string
+	for _, mime := range source {
+		if slices.Contains(target, mime) && !slices.Contains(matched, mime) {
+			matched = append(matched, mime)
+		}
+	}
+	return matched
+}
+
 func (q *Router) execute(c Command) {
 	// The command can be executed immediately if event delivery is not frozen, and
 	// no event receiver has completed their event handling.
