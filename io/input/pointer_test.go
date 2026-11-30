@@ -1228,13 +1228,9 @@ func TestTransfer(t *testing.T) {
 		)
 		assertEventSequence(t, events(&r, -1, source), transfer.RequestEvent{Type: "file"})
 		assertEventSequence(t, events(&r, -1, target), transfer.InitiateEvent{Types: []string{"file"}})
-		r.Queue(DropEvent{
-			Position: f32.Pt(40, 10),
-			Type:     "file",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(strings.NewReader("external"))
-			},
-		})
+		r.Queue(drop(f32.Pt(40, 10), "file", func() io.ReadCloser {
+			return io.NopCloser(strings.NewReader("external"))
+		})...)
 		assertEventSequence(t, events(&r, -1, source))
 		evs := events(&r, -1, target)
 		if len(evs) != 3 {

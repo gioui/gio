@@ -57,17 +57,27 @@ type pointerInfo struct {
 	// entered tracks the tags that contain the pointer.
 	entered []event.Tag
 
-	transfer transferState
+	transfer pointerTransferState
 }
 
-// transferState tracks a drag-and-drop transfer.
-type transferState struct {
+// pointerTransferState tracks a drag-and-drop transfer.
+type pointerTransferState struct {
 	// source is the data source, or nil when another application
 	// provides the data.
 	source event.Tag
 	// target is the drop target, set when the drag is released.
 	target event.Tag
 	// types lists the MIME types offered by the source.
+	types []string
+}
+
+type transferState struct {
+	targets []transferTargetInfo
+	types   []string
+}
+
+type transferTargetInfo struct {
+	tag   event.Tag
 	types []string
 }
 
@@ -409,19 +419,86 @@ func (c *pointerCollector) cursor(cursor pointer.Cursor) {
 	area.cursor = cursor
 }
 
-func (q *pointerQueue) drop(handlers map[event.Tag]*handler, e DropEvent) []taggedEvent {
-	var drag transferState
-	evts := drag.start(handlers, nil, []string{e.Type}, nil)
-	var entered []event.Tag
-	q.hitTest(e.Position, func(n *hitNode) bool {
-		if _, ok := handlers[n.tag]; ok {
-			entered = addHandler(entered, n.tag)
+func (q *pointerQueue) updateTransferTargets(handlers map[event.Tag]*handler, drag *transferState, evts []taggedEvent) []taggedEvent {
+	var targets []transferTargetInfo
+	for tag, h := range handlers {
+		if h.pointer.areaPlusOne == 0 || len(drag.types) == 0 {
+			continue
+		}
+		filter := &h.filter.pointer
+		filter.targetMimes = unique(filter.targetMimes)
+		if matched := intersect(drag.types, filter.targetMimes); len(matched) > 0 {
+			targets = append(targets, transferTargetInfo{tag: tag, types: matched})
+		}
+	}
+	for _, old := range drag.targets {
+		if target, ok := findTransferTarget(targets, old.tag); !ok || !slices.Equal(old.types, target.types) {
+			evts = append(evts, taggedEvent{tag: old.tag, event: transfer.CancelEvent{}})
+		}
+	}
+	for _, target := range targets {
+		if old, ok := findTransferTarget(drag.targets, target.tag); !ok || !slices.Equal(old.types, target.types) {
+			evts = append(evts, taggedEvent{tag: target.tag, event: transfer.InitiateEvent{Types: slices.Clone(target.types)}})
+		}
+	}
+	drag.targets = targets
+	return evts
+}
+
+func findTransferTarget(targets []transferTargetInfo, tag event.Tag) (transferTargetInfo, bool) {
+	for _, target := range targets {
+		if target.tag == tag {
+			return target, true
+		}
+	}
+	return transferTargetInfo{}, false
+}
+
+func (q *pointerQueue) initiateExternal(handlers map[event.Tag]*handler, drag transferState, types []string) (transferState, []taggedEvent) {
+	var evts []taggedEvent
+	types = unique(slices.Clone(types))
+	if slices.Equal(drag.types, types) {
+		return drag, nil
+	}
+	if len(drag.types) > 0 {
+		evts = drag.cancel(evts)
+	}
+	if len(types) > 0 {
+		drag = transferState{types: types}
+		evts = q.updateTransferTargets(handlers, &drag, evts)
+	} else {
+		drag = transferState{}
+	}
+	return drag, evts
+}
+
+func (drag transferState) cancel(evts []taggedEvent) []taggedEvent {
+	for _, target := range drag.targets {
+		evts = append(evts, taggedEvent{tag: target.tag, event: transfer.CancelEvent{}})
+	}
+	return evts
+}
+
+func (q *pointerQueue) dropExternal(drag transferState, data transfer.DataEvent) (transferState, []taggedEvent) {
+	var evts []taggedEvent
+	if target := q.transferTargetAt(drag, data.Type, data.Position); target != nil {
+		evts = append(evts, taggedEvent{tag: target, event: data})
+	}
+	evts = drag.cancel(evts)
+	return transferState{}, evts
+}
+
+func (q *pointerQueue) transferTargetAt(drag transferState, mime string, pos f32.Point) event.Tag {
+	var target event.Tag
+	q.hitTest(pos, func(node *hitNode) bool {
+		candidate, ok := findTransferTarget(drag.targets, node.tag)
+		if ok && slices.Contains(candidate.types, mime) {
+			target = node.tag
+			return false
 		}
 		return true
 	})
-	target, mime := transferTarget(handlers, drag.types, entered)
-	evts = drag.release(handlers, target, mime, evts)
-	return drag.offer(handlers, transfer.DataEvent{Type: e.Type, Open: e.Open}, evts)
+	return target
 }
 
 func (q *pointerQueue) offer(handlers map[event.Tag]*handler, state pointerState, req transfer.OfferCmd) (pointerState, []taggedEvent) {
@@ -447,7 +524,7 @@ func (q *pointerQueue) offer(handlers map[event.Tag]*handler, state pointerState
 }
 
 // offer delivers data to the drop target and completes the transfer.
-func (drag *transferState) offer(handlers map[event.Tag]*handler, data transfer.DataEvent, evts []taggedEvent) []taggedEvent {
+func (drag *pointerTransferState) offer(handlers map[event.Tag]*handler, data transfer.DataEvent, evts []taggedEvent) []taggedEvent {
 	if drag.target != nil {
 		evts = append(evts, taggedEvent{tag: drag.target, event: data})
 	}
@@ -763,6 +840,9 @@ func (q *pointerQueue) SemanticArea(areaIdx int) (semanticContent, int) {
 
 func (q *pointerQueue) Push(handlers map[event.Tag]*handler, state pointerState, e pointer.Event) (pointerState, []taggedEvent) {
 	var evts []taggedEvent
+	if e.Kind == pointer.Drag {
+		return state, nil
+	}
 	if e.Kind == pointer.Cancel {
 		for _, p := range state.pointers {
 			evts = p.transfer.cancel(handlers, evts)
@@ -971,8 +1051,8 @@ func (q *pointerQueue) deliverDropEvent(handlers map[event.Tag]*handler, p point
 }
 
 // start initiates a transfer of types from source.
-func (drag *transferState) start(handlers map[event.Tag]*handler, source event.Tag, types []string, evts []taggedEvent) []taggedEvent {
-	*drag = transferState{source: source, types: slices.Clone(types)}
+func (drag *pointerTransferState) start(handlers map[event.Tag]*handler, source event.Tag, types []string, evts []taggedEvent) []taggedEvent {
+	*drag = pointerTransferState{source: source, types: slices.Clone(types)}
 	for k, h := range handlers {
 		if matched := mimeIntersection(types, h.filter.pointer.targetMimes); len(matched) > 0 {
 			evts = append(evts, taggedEvent{tag: k, event: transfer.InitiateEvent{Types: matched}})
@@ -983,7 +1063,7 @@ func (drag *transferState) start(handlers map[event.Tag]*handler, source event.T
 
 // release selects the drop target and requests the data from the source.
 // The transfer is canceled if there is no target.
-func (drag *transferState) release(handlers map[event.Tag]*handler, target event.Tag, mime string, evts []taggedEvent) []taggedEvent {
+func (drag *pointerTransferState) release(handlers map[event.Tag]*handler, target event.Tag, mime string, evts []taggedEvent) []taggedEvent {
 	drag.target = target
 	if target == nil {
 		return drag.cancel(handlers, evts)
@@ -1008,7 +1088,7 @@ func transferTarget(handlers map[event.Tag]*handler, types []string, targets []e
 }
 
 // cancel ends the transfer and notifies the source and all potential targets.
-func (drag *transferState) cancel(handlers map[event.Tag]*handler, evts []taggedEvent) []taggedEvent {
+func (drag *pointerTransferState) cancel(handlers map[event.Tag]*handler, evts []taggedEvent) []taggedEvent {
 	if drag.source != nil {
 		evts = append(evts, taggedEvent{tag: drag.source, event: transfer.CancelEvent{}})
 	}
@@ -1018,8 +1098,19 @@ func (drag *transferState) cancel(handlers map[event.Tag]*handler, evts []tagged
 			evts = append(evts, taggedEvent{tag: k, event: transfer.CancelEvent{}})
 		}
 	}
-	*drag = transferState{}
+	*drag = pointerTransferState{}
 	return evts
+}
+
+// acceptsTransferAt reports whether a handler at position accepts mime.
+func (q *pointerQueue) acceptsTransferAt(handlers map[event.Tag]*handler, mime string, position f32.Point) bool {
+	accept := false
+	q.hitTest(position, func(n *hitNode) bool {
+		h, ok := handlers[n.tag]
+		accept = ok && slices.Contains(h.filter.pointer.targetMimes, mime)
+		return !accept
+	})
+	return accept
 }
 
 // ClipFor clips r to the parents of area.

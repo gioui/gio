@@ -27,6 +27,7 @@ package transfer
 import (
 	"io"
 
+	"gioui.org/f32"
 	"gioui.org/io/event"
 )
 
@@ -92,6 +93,12 @@ func (CancelEvent) ImplementsEvent() {}
 
 // DataEvent is sent to the target receiving the transfer.
 type DataEvent struct {
+	// Drop reports data delivered by the platform drag-and-drop system,
+	// including a drop from another Gio window in the same process.
+	Drop bool
+	// Position is the platform-reported drop position in window coordinates,
+	// measured in pixels.
+	Position f32.Point
 	// Type is the MIME type of Data.
 	Type string
 	// Open returns the transfer data. It is only valid to call Open in the frame
