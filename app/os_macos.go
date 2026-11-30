@@ -591,8 +591,14 @@ func (w *window) EditorStateChanged(old, new editorState) {
 	}
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {
-	C.setFileDrop(w.view, C.bool(enabled))
+func (w *window) SetDropTypes(types []string) {
+	for _, mime := range types {
+		if mime == fileDropType {
+			C.setFileDrop(w.view, true)
+			return
+		}
+	}
+	C.setFileDrop(w.view, false)
 }
 
 func (w *window) ShowTextInput(show bool) {}

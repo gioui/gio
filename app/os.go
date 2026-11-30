@@ -193,12 +193,11 @@ type driver interface {
 	ReadClipboard()
 	// WriteClipboard requests a clipboard write.
 	WriteClipboard(c clipboardContent)
+	SetDropTypes(types []string)
 	// Configure the window.
 	Configure([]Option)
 	// SetCursor updates the current cursor to name.
 	SetCursor(cursor pointer.Cursor)
-	// SetFileDropEnabled enables or disables file drops for the window.
-	SetFileDropEnabled(enabled bool)
 	// Perform actions on the window.
 	Perform(system.Action)
 	// EditorStateChanged notifies the driver that the editor state changed.

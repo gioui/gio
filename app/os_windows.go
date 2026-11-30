@@ -1165,8 +1165,14 @@ func loadCursor(cursor pointer.Cursor) (syscall.Handle, error) {
 	}
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {
-	windows.DragAcceptFiles(w.hwnd, enabled)
+func (w *window) SetDropTypes(types []string) {
+	for _, mime := range types {
+		if mime == fileDropType {
+			windows.DragAcceptFiles(w.hwnd, true)
+			return
+		}
+	}
+	windows.DragAcceptFiles(w.hwnd, false)
 }
 
 func (w *window) ShowTextInput(show bool) {

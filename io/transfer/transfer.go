@@ -7,21 +7,9 @@
 //   - Data targets use [TargetFilter] to receive data through a [DataEvent].
 //     The target must close the reader returned by [DataEvent.Open] after use.
 //
-// When a user initiates a pointer-guided drag and drop transfer, the
-// potential targets receive an InitiateEvent.
-// Potential targets are targets with at least one MIME type in common
-// with the source. When a drag gesture completes, a CancelEvent is sent
-// to the source and all potential targets.
-//
-// The RequestEvent is sent to the source upon drop.
-//
-// Files dropped from another application use the MIME type "text/uri-list".
-// [DataEvent.Open] returns file URIs separated by CRLF, not file contents.
-// The platform supplies the data.
-//
-// File drops are currently supported on Windows and macOS. These implementations
-// report the drop after the files are released. Targets receive [InitiateEvent]
-// and [CancelEvent] at that point; the selected target also receives [DataEvent].
+// Potential drop targets receive an [InitiateEvent] when a drag is offered.
+// The target that receives the drop gets a [DataEvent]. A [CancelEvent] tells
+// a source or target to clear its drag state.
 package transfer
 
 import (
@@ -41,6 +29,8 @@ type OfferCmd struct {
 	// transfer is complete or cancelled.
 	// Data must be kept valid until closed, and it may be used from
 	// a goroutine separate from the one processing the frame.
+	// Close may run concurrently with Read to cancel a transfer. A blocking
+	// Read should return when Data is closed.
 	Data io.ReadCloser
 }
 
@@ -66,20 +56,19 @@ type TargetFilter struct {
 	Type string
 }
 
-// RequestEvent requests data from a data source. The source must
-// respond with an OfferCmd.
+// RequestEvent requests data from a data source. To supply the data, the
+// source must respond with an [OfferCmd] in the frame that receives the event.
 type RequestEvent struct {
-	// Type is the first matched type between the source and the target.
+	// Type is the MIME type requested from the source.
 	Type string
 }
 
 func (RequestEvent) ImplementsEvent() {}
 
-// InitiateEvent is sent to potential data targets when a drag-and-drop
-// transfer gesture is initiated.
+// InitiateEvent is sent to potential drop targets when a drag is offered.
 type InitiateEvent struct {
-	// Types lists the MIME types offered by the source. When delivered to
-	// a target, it contains only the types also accepted by that target.
+	// Types lists the offered MIME types. When delivered to a target, it
+	// contains only types listed in the target's current [TargetFilter] values.
 	Types []string
 }
 
@@ -93,16 +82,17 @@ func (CancelEvent) ImplementsEvent() {}
 
 // DataEvent is sent to the target receiving the transfer.
 type DataEvent struct {
-	// Drop reports data delivered by the platform drag-and-drop system,
-	// including a drop from another Gio window in the same process.
+	// Drop reports whether the data came from a drag-and-drop operation.
 	Drop bool
-	// Position is the platform-reported drop position in window coordinates,
-	// measured in pixels.
+	// Position is the drop location in window coordinates, measured in pixels.
+	// It is only meaningful when Drop is true.
 	Position f32.Point
 	// Type is the MIME type of Data.
 	Type string
 	// Open returns the transfer data. It is only valid to call Open in the frame
 	// the DataEvent is received. The caller must close the return value after use.
+	// For file drops of type "text/uri-list", the reader returns file URIs
+	// separated by CRLF, not the contents of the files.
 	Open func() io.ReadCloser
 }
 

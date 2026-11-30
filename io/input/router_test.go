@@ -523,6 +523,81 @@ func TestExternalTransferMIMEIntersection(t *testing.T) {
 	assertEventTypeSequence(t, events(&r, -1, textFilter), transfer.CancelEvent{})
 }
 
+func TestPlatformDrag(t *testing.T) {
+	const mime = "text/plain"
+	for _, test := range []string{"same window", "another window", "release before handoff", "source removed", "cancel"} {
+		t.Run(test, func(t *testing.T) {
+			sourceWindow, receiver, source, target, ops := platformDragSetup(test == "another window", mime)
+			sourceWindow.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(5, 5)}, pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(15, 5)})
+			assertEventSequence(t, events(sourceWindow, -1, source))
+			assertEventSequence(t, events(receiver, -1, target))
+			if test == "release before handoff" {
+				sourceWindow.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(25, 5)})
+			}
+			if test == "source removed" {
+				ops.Reset()
+			}
+			sourceWindow.Frame(ops)
+			types := sourceWindow.BeginDrag(0)
+			if test == "release before handoff" || test == "source removed" {
+				if types != nil {
+					t.Fatalf("started drag after %s: %v", test, types)
+				}
+				return
+			}
+			if !slices.Equal(types, []string{mime}) || sourceWindow.BeginDrag(0) != nil {
+				t.Fatal("expected a single platform handoff")
+			}
+			if test != "cancel" {
+				var data io.ReadCloser
+				sourceWindow.RequestDragData(mime, func(reader io.ReadCloser) { data = reader })
+				assertEventSequence(t, events(sourceWindow, -1, source), transfer.RequestEvent{Type: mime})
+				reader := payload("hello")()
+				sourceWindow.Source().Execute(transfer.OfferCmd{Tag: source.Target, Type: mime, Data: reader})
+				if data != reader {
+					t.Fatal("platform did not receive the source reader")
+				}
+				receiver.Queue(drop(f32.Pt(25, 5), mime, func() io.ReadCloser { return data })...)
+				evts := events(receiver, -1, target)
+				assertEventTypeSequence(t, evts, transfer.InitiateEvent{}, transfer.DataEvent{}, transfer.CancelEvent{})
+				assertData(t, evts[1], "hello")
+			}
+			sourceWindow.EndDrag()
+			sourceWindow.EndDrag()
+			assertEventSequence(t, events(sourceWindow, -1, source), transfer.CancelEvent{})
+			assertEventSequence(t, events(receiver, -1, target))
+		})
+	}
+}
+
+func platformDragSetup(anotherWindow bool, mime string) (*Router, *Router, transfer.SourceFilter, transfer.TargetFilter, *op.Ops) {
+	sourceWindow := new(Router)
+	receiver := sourceWindow
+	if anotherWindow {
+		receiver = new(Router)
+	}
+	source := transfer.SourceFilter{Target: new(int), Type: mime}
+	target := transfer.TargetFilter{Target: new(int), Type: mime}
+	sourceOps := new(op.Ops)
+	area := clip.Rect(image.Rect(0, 0, 10, 10)).Push(sourceOps)
+	event.Op(sourceOps, source.Target)
+	area.Pop()
+	targetOps := sourceOps
+	if anotherWindow {
+		targetOps = new(op.Ops)
+	}
+	receiver.Event(target)
+	area = clip.Rect(image.Rect(20, 0, 30, 10)).Push(targetOps)
+	event.Op(targetOps, target.Target)
+	area.Pop()
+	if anotherWindow {
+		receiver.Frame(targetOps)
+	}
+	sourceWindow.Event(source)
+	sourceWindow.Frame(sourceOps)
+	return sourceWindow, receiver, source, target, sourceOps
+}
+
 func TestExternalTransferTargetsUpdateWithFrames(t *testing.T) {
 	var r Router
 	var ops op.Ops
@@ -593,22 +668,63 @@ type dropReader struct {
 
 func TestCloseDragTransfers(t *testing.T) {
 	const mime = "text/plain"
-	var router Router
-	var ops op.Ops
-	target := transfer.TargetFilter{Target: new(int), Type: mime}
-	router.Event(target)
-	event.Op(&ops, target.Target)
-	router.Frame(&ops)
+	router, _, source, _, _ := platformDragSetup(false, mime)
+	router.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(5, 5)})
+	if len(router.BeginDrag(0)) == 0 {
+		t.Fatal("drag did not start")
+	}
+	replies := 0
+	router.RequestDragData(mime, func(reader io.ReadCloser) {
+		replies++
+		if reader != nil {
+			t.Error("unexpected reader for cancelled request")
+		}
+	})
 	unclaimed := &dropReader{Reader: strings.NewReader("unclaimed")}
 	router.Queue(drop(f32.Pt(25, 5), mime, func() io.ReadCloser { return unclaimed })...)
 	router.CloseTransfers()
 	router.CloseTransfers()
-	if !unclaimed.closed {
-		t.Fatal("unclaimed drop reader was not closed")
+	late := &dropReader{Reader: strings.NewReader("late offer")}
+	router.Source().Execute(transfer.OfferCmd{Tag: source.Target, Type: mime, Data: late})
+	if replies != 1 || !unclaimed.closed || !late.closed {
+		t.Fatalf("replies=%d unclaimed.closed=%v late.closed=%v", replies, unclaimed.closed, late.closed)
 	}
 }
 
 func (r *dropReader) Close() error {
 	r.closed = true
 	return nil
+}
+
+func TestDragRequestExpiresAtFrame(t *testing.T) {
+	const mime = "text/plain"
+	router, _, source, _, ops := platformDragSetup(false, mime)
+	router.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(5, 5)})
+	if len(router.BeginDrag(0)) == 0 {
+		t.Fatal("drag did not start")
+	}
+	var declined int
+	router.RequestDragData(mime, func(reader io.ReadCloser) {
+		if reader != nil {
+			t.Fatal("unanswered request got a reader")
+		}
+		declined++
+	})
+	assertEventSequence(t, events(router, -1, source), transfer.RequestEvent{Type: mime})
+	router.Frame(ops)
+	late := new(dropReader)
+	router.Source().Execute(transfer.OfferCmd{Tag: source.Target, Type: mime, Data: late})
+	if declined != 1 || !late.closed {
+		t.Fatal("unanswered request survived the frame")
+	}
+	var got io.ReadCloser
+	router.RequestDragData(mime, func(reader io.ReadCloser) { got = reader })
+	assertEventSequence(t, events(router, -1, source), transfer.RequestEvent{Type: mime})
+	next := new(dropReader)
+	router.Source().Execute(transfer.OfferCmd{Tag: source.Target, Type: mime, Data: next})
+	router.EndDrag()
+	if got != next || next.closed || declined != 1 {
+		t.Fatal("new request did not get its own reader")
+	}
+	got.Close()
 }

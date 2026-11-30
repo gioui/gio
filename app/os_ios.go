@@ -306,6 +306,8 @@ func (w *window) ReadClipboard() {
 	})
 }
 
+func (w *window) SetDropTypes([]string) {}
+
 func (w *window) WriteClipboard(c clipboardContent) {
 	u16 := utf16.Encode([]rune(string(c.data)))
 	chars := (*C.unichar)(unsafe.Pointer(unsafe.SliceData(u16)))
@@ -367,8 +369,6 @@ func (w *window) lookupTouch(last bool, touch C.CFTypeRef) pointer.ID {
 func (w *window) contextView() C.CFTypeRef {
 	return w.view
 }
-
-func (w *window) SetFileDropEnabled(enabled bool) {}
 
 func (w *window) ShowTextInput(show bool) {
 	if show {

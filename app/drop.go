@@ -4,6 +4,7 @@ package app
 
 import (
 	"bytes"
+	stdcontext "context"
 	"io"
 	"net/url"
 	"path/filepath"
@@ -11,24 +12,55 @@ import (
 
 	"gioui.org/f32"
 	"gioui.org/io/event"
+	"gioui.org/io/pointer"
 	"gioui.org/io/transfer"
 )
 
 // fileDropType is the MIME type for file URI lists.
 const fileDropType = "text/uri-list"
 
-type platformDragDriver interface {
-	StartDrag(data map[string][]byte)
-	SetDropTypes(types []string)
+func (c *callbacks) beginDrag(id pointer.ID) []string {
+	return c.w.queue.BeginDrag(id)
+}
+
+func (c *callbacks) requestDragData(mime string, reply func(io.ReadCloser)) {
+	c.w.queue.RequestDragData(mime, reply)
 }
 
 func (c *callbacks) bindDropTarget(data transfer.DataEvent) event.Event {
 	return c.w.queue.BindDropTarget(data)
 }
 
+func (c *callbacks) requestDragDataSync(mime string, frame func()) io.ReadCloser {
+	var data io.ReadCloser
+	waiting := true
+	c.requestDragData(mime, func(reader io.ReadCloser) {
+		if waiting {
+			data = reader
+		} else if reader != nil {
+			reader.Close()
+		}
+	})
+	frame()
+	waiting = false
+	return data
+}
+
 type nativeDropReader struct {
 	io.Reader
 	release func()
+}
+
+func copyDragData(ctx stdcontext.Context, dst io.WriteCloser, src io.ReadCloser) {
+	closeBoth := func() {
+		dst.Close()
+		src.Close()
+	}
+	stop := stdcontext.AfterFunc(ctx, closeBoth)
+	io.Copy(dst, src)
+	if stop() {
+		closeBoth()
+	}
 }
 
 func (reader *nativeDropReader) Close() error {

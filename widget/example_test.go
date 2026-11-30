@@ -127,26 +127,45 @@ func ExampleDraggable_Layout() {
 	widget()
 	r.Frame(gtx.Ops)
 
-	// Send drag and drop gesture events.
+	// Start a platform drag from the draggable.
 	r.Queue(
 		pointer.Event{
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
 			Kind:     pointer.Press,
 			Position: f32.Pt(5, 5), // in the drag area
 		},
 		pointer.Event{
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
 			Kind:     pointer.Move,
-			Position: f32.Pt(5, 5), // in the drop area
-		},
-		pointer.Event{
-			Kind:     pointer.Release,
-			Position: f32.Pt(30, 30), // in the drop area
+			Position: f32.Pt(6, 5), // start dragging
 		},
 	)
 	// Let the widget process the events.
+	if len(r.BeginDrag(0)) == 0 {
+		return
+	}
+	var data io.ReadCloser
+	r.RequestDragData(mime, func(reader io.ReadCloser) { data = reader })
 	widget()
 	r.Frame(gtx.Ops)
+	if data == nil {
+		return
+	}
 
-	// Process the transfer.DataEvent.
+	// The platform reports the drop, including a drop in the same window.
+	r.Queue(
+		transfer.InitiateEvent{Types: []string{mime}},
+		transfer.DataEvent{
+			Drop:     true,
+			Position: f32.Pt(30, 30),
+			Type:     mime,
+			Open: func() io.ReadCloser {
+				return data
+			},
+		},
+	)
 	widget()
 
 	// Output:

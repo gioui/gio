@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -76,8 +77,8 @@ type Window struct {
 		*material.Theme
 		*widget.Decorations
 	}
-	fileDropEnabled bool
-	nocontext       bool
+	dropTypes []string
+	nocontext bool
 	// semantic data, lazily evaluated if requested by a backend to speed up
 	// the cases where semantic data is not needed.
 	semantic struct {
@@ -253,9 +254,10 @@ func (w *Window) updateState() {
 	}
 	w.semantic.uptodate = false
 	q := &w.queue
-	if accept := q.AcceptsTransfer("text/uri-list"); accept != w.fileDropEnabled {
-		w.fileDropEnabled = accept
-		w.driver.SetFileDropEnabled(accept)
+	types := q.TransferTargetTypes()
+	if !slices.Equal(types, w.dropTypes) {
+		w.dropTypes = types
+		w.driver.SetDropTypes(types)
 	}
 	switch q.TextInputState() {
 	case input.TextInputOpen:
@@ -418,6 +420,13 @@ func (c *callbacks) SetDriver(d driver) {
 
 func (c *callbacks) ProcessFrame(frame *op.Ops, ack chan<- struct{}) {
 	c.w.processFrame(frame, ack)
+}
+
+func (c *callbacks) DragEnded() {
+	c.w.queue.EndDrag()
+	if c.w.driver != nil {
+		c.Invalidate()
+	}
 }
 
 func (c *callbacks) ProcessEvent(e event.Event) bool {
