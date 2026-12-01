@@ -575,10 +575,7 @@ func (s *shaperImpl) Shape(pathOps *op.Ops, gs []Glyph) clip.PathSpec {
 		}
 
 		// Move to glyph position.
-		pos := f32.Point{
-			X: fixedToFloat((g.X - x) - g.Offset.X),
-			Y: -fixedToFloat(g.Offset.Y),
-		}
+		pos := glyphOrigin(g, x)
 		builder.Move(pos.Sub(lastPos))
 		lastPos = pos
 		var lastArg f32.Point
@@ -619,6 +616,15 @@ func (s *shaperImpl) Shape(pathOps *op.Ops, gs []Glyph) clip.PathSpec {
 		lastPos = lastPos.Add(lastArg)
 	}
 	return builder.End()
+}
+
+// glyphOrigin returns the origin of the glyph relative to the origin of the
+// first glyph of its run, with the shaping offset applied.
+func glyphOrigin(g Glyph, base fixed.Int26_6) f32.Point {
+	return f32.Point{
+		X: fixedToFloat((g.X - base) + g.Offset.X),
+		Y: -fixedToFloat(g.Offset.Y),
+	}
 }
 
 func fixedToFloat(i fixed.Int26_6) float32 {
@@ -675,7 +681,7 @@ func (s *shaperImpl) Bitmaps(ops *op.Ops, gs []Glyph) op.CallOp {
 				imgSize = bitmapData.size
 			}
 			off := op.Affine(f32.AffineId().Offset(f32.Point{
-				X: fixedToFloat((g.X - x) + g.Offset.X),
+				X: glyphOrigin(g, x).X,
 				Y: fixedToFloat(g.Offset.Y + g.Bounds.Min.Y),
 			})).Push(ops)
 			cl := clip.Rect{Max: imgSize}.Push(ops)
