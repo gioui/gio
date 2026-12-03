@@ -5,6 +5,7 @@
 package app
 
 import (
+	"bytes"
 	"errors"
 	"image"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"gioui.org/internal/f32"
 	"gioui.org/io/event"
@@ -44,16 +46,9 @@ __attribute__ ((visibility ("hidden"))) CFTypeRef gio_createView(int presentWith
 __attribute__ ((visibility ("hidden"))) CFTypeRef gio_createWindow(CFTypeRef viewRef, CGFloat width, CGFloat height);
 __attribute__ ((visibility ("hidden"))) void gio_viewSetHandle(CFTypeRef viewRef, uintptr_t handle);
 
-static void setFileDrop(CFTypeRef viewRef, bool accept) {
-	@autoreleasepool {
-		NSView *view = (__bridge NSView *)viewRef;
-		if (accept) {
-			[view registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSFilenamesPboardType]];
-		} else {
-			[view unregisterDraggedTypes];
-		}
-	}
-}
+void gio_setDropTypes(CFTypeRef view, CFTypeRef types);
+static CFTypeRef newDragTypes(void) {return (__bridge_retained CFTypeRef)[NSMutableArray new];}
+static void addDragType(CFTypeRef types, CFTypeRef mime) {[(__bridge NSMutableArray *)types addObject:(__bridge NSString *)mime];}
 
 static void writeClipboard(CFTypeRef str, int sensitive) {
 	@autoreleasepool {
@@ -591,10 +586,6 @@ func (w *window) EditorStateChanged(old, new editorState) {
 	}
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {
-	C.setFileDrop(w.view, C.bool(enabled))
-}
-
 func (w *window) ShowTextInput(show bool) {}
 
 func (w *window) SetInputHint(_ key.InputHint) {}
@@ -769,8 +760,118 @@ func gio_onMouse(h C.uintptr_t, evt C.CFTypeRef, cdir C.int, cbtn C.NSInteger, x
 	})
 }
 
+func (w *window) SetDropTypes(types []string) {
+	array := C.newDragTypes()
+	defer C.CFRelease(array)
+	for _, mime := range types {
+		name := stringToNSString(mime)
+		C.addDragType(array, name)
+		C.CFRelease(name)
+	}
+	C.gio_setDropTypes(w.view, array)
+	if len(types) == 0 {
+		w.ProcessEvent(transfer.CancelEvent{})
+	}
+}
+
+//export gio_beginDrag
+func gio_beginDrag(h C.uintptr_t) C.CFTypeRef {
+	w := windowFor(h)
+	types := w.w.beginDrag(0)
+	if len(types) == 0 {
+		return 0
+	}
+	array := C.newDragTypes()
+	for _, mime := range types {
+		name := stringToNSString(mime)
+		C.addDragType(array, name)
+		C.CFRelease(name)
+	}
+	return array
+}
+
+//export gio_readDragData
+func gio_readDragData(h C.uintptr_t, mime C.CFTypeRef) C.CFDataRef {
+	w := windowFor(h)
+	if w.loop.delivering {
+		return 0
+	}
+	reader := w.w.requestDragDataSync(nsstringToString(mime), w.draw)
+	if reader == nil {
+		return 0
+	}
+	defer reader.Close()
+	data := C.CFDataCreateMutable(0, 0)
+	if data == 0 {
+		return 0
+	}
+	var buf [32768]byte
+	for {
+		n, err := reader.Read(buf[:])
+		if n > 0 {
+			C.CFDataAppendBytes(data, (*C.UInt8)(unsafe.Pointer(&buf[0])), C.CFIndex(n))
+		}
+		if err == io.EOF {
+			return C.CFDataRef(data)
+		}
+		if err != nil {
+			C.CFRelease(C.CFTypeRef(data))
+			return 0
+		}
+	}
+}
+
+//export gio_onDragEnded
+func gio_onDragEnded(h C.uintptr_t) {
+	w := windowFor(h)
+	w.pointerBtns &^= pointer.ButtonPrimary
+	w.w.DragEnded()
+}
+
+//export gio_onPlatformDrag
+func gio_onPlatformDrag(h C.uintptr_t, types C.CFTypeRef, count C.NSUInteger, x, y C.CGFloat) C.NSInteger {
+	w := windowFor(h)
+	pos := f32.Point{X: float32(x) * w.scale, Y: float32(y) * w.scale}
+	var offered []string
+	for index := range int(count) {
+		offered = append(offered, nsstringToString(C.fileDropPath(types, C.NSUInteger(index))))
+	}
+	w.platformDragEvent(transfer.InitiateEvent{Types: offered})
+	for index, mime := range offered {
+		if w.w.AcceptsTransferAt(mime, pos) {
+			return C.NSInteger(index)
+		}
+	}
+	return -1
+}
+
+//export gio_onDataDrop
+func gio_onDataDrop(h C.uintptr_t, mime C.CFTypeRef, data C.CFDataRef, x, y C.CGFloat) C.bool {
+	w := windowFor(h)
+	pos := f32.Pt(float32(x)*w.scale, float32(y)*w.scale)
+	ref := C.CFRetain(C.CFTypeRef(data))
+	payload := unsafe.Slice((*byte)(unsafe.Pointer(C.CFDataGetBytePtr(data))), int(C.CFDataGetLength(data)))
+	w.ProcessEvent(platformDrop(pos, nsstringToString(mime), &nativeDropReader{
+		Reader: bytes.NewReader(payload), release: func() { C.CFRelease(ref) },
+	}))
+	return true
+}
+
+//export gio_onPlatformDragExited
+func gio_onPlatformDragExited(h C.uintptr_t) {
+	windowFor(h).platformDragEvent(transfer.CancelEvent{})
+}
+
+func (w *window) platformDragEvent(e event.Event) {
+	w.ProcessEvent(e)
+	// AppKit tracks the drag in its own event loop, so draw here.
+	if w.anim && w.view != 0 {
+		w.draw()
+	}
+}
+
 //export gio_onFileDrop
-func gio_onFileDrop(h C.uintptr_t, paths C.CFTypeRef, count C.NSUInteger, x, y C.CGFloat) {
+func gio_onFileDrop(h C.uintptr_t, paths C.CFTypeRef, count C.NSUInteger, x, y C.CGFloat) C.bool {
 	w := windowFor(h)
 	files := make([]string, 0, int(count))
 	for i := range int(count) {
@@ -779,9 +880,10 @@ func gio_onFileDrop(h C.uintptr_t, paths C.CFTypeRef, count C.NSUInteger, x, y C
 		}
 	}
 	if len(files) > 0 {
-		pos := f32.Point{X: float32(x) * w.scale, Y: float32(y) * w.scale}
+		pos := f32.Pt(float32(x)*w.scale, float32(y)*w.scale)
 		w.ProcessEvent(fileDropEvent(pos, files))
 	}
+	return C.bool(len(files) > 0)
 }
 
 //export gio_onDraw

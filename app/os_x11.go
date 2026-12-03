@@ -161,6 +161,8 @@ func (w *x11Window) ReadClipboard() {
 	C.XConvertSelection(w.x, w.atoms.clipboard, w.atoms.utf8string, w.atoms.clipboardContent, w.xw, C.CurrentTime)
 }
 
+func (w *x11Window) SetDropTypes([]string) {}
+
 func (w *x11Window) WriteClipboard(c clipboardContent) {
 	w.clipboard = c
 	C.XSetSelectionOwner(w.x, w.atoms.clipboard, w.xw, C.CurrentTime)
@@ -333,8 +335,6 @@ func (w *x11Window) SetCursor(cursor pointer.Cursor) {
 	// XDefineCursor will use the default cursor.
 	C.XDefineCursor(w.x, w.xw, c)
 }
-
-func (w *x11Window) SetFileDropEnabled(enabled bool) {}
 
 func (w *x11Window) ShowTextInput(show bool) {}
 

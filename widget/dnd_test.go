@@ -2,16 +2,15 @@ package widget
 
 import (
 	"image"
+	"io"
+	"strings"
 	"testing"
 
 	"gioui.org/f32"
-	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/pointer"
-	"gioui.org/io/transfer"
 	"gioui.org/layout"
 	"gioui.org/op"
-	"gioui.org/op/clip"
 )
 
 func TestDraggable(t *testing.T) {
@@ -25,70 +24,41 @@ func TestDraggable(t *testing.T) {
 	drag := &Draggable{
 		Type: "file",
 	}
-	tgt := new(int)
-	defer pointer.PassOp{}.Push(gtx.Ops).Pop()
-	dims := drag.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	drag.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Dimensions{Size: gtx.Constraints.Min}
 	}, nil)
-	stack := clip.Rect{Max: dims.Size}.Push(gtx.Ops)
-	event.Op(gtx.Ops, tgt)
-	stack.Pop()
 
 	drag.Update(gtx)
-	r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
 	r.Frame(gtx.Ops)
 	r.Queue(
 		pointer.Event{
-			Position: f32.Pt(10, 10),
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
+			Position: f32.Pt(5, 5),
 			Kind:     pointer.Press,
 		},
 		pointer.Event{
-			Position: f32.Pt(20, 10),
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
+			Position: f32.Pt(6, 5),
 			Kind:     pointer.Move,
 		},
-		pointer.Event{
-			Position: f32.Pt(20, 10),
-			Kind:     pointer.Release,
-		},
 	)
-	ofr := &offer{data: "hello"}
-	drag.Update(gtx)
-	r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
-	drag.Offer(gtx, "file", ofr)
-
-	e, ok := r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
-	if !ok {
-		t.Fatalf("expected event")
+	if types := r.BeginDrag(0); len(types) != 1 || types[0] != drag.Type {
+		t.Fatalf("unexpected drag types: %v", types)
 	}
-	ev := e.(transfer.DataEvent)
-	if got, want := ev.Type, "file"; got != want {
-		t.Errorf("expected %v; got %v", got, want)
+	var data io.ReadCloser
+	r.RequestDragData(drag.Type, func(reader io.ReadCloser) { data = reader })
+	mime, ok := drag.Update(gtx)
+	if !ok || mime != drag.Type {
+		t.Fatal("expected a request for the draggable's type")
 	}
-	if ofr.closed {
-		t.Error("offer closed prematurely")
-	}
-	e, ok = r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
-	if !ok {
-		t.Fatalf("expected event")
-	}
-	if _, ok := e.(transfer.CancelEvent); !ok {
-		t.Fatalf("expected transfer.CancelEvent event")
-	}
+	reader := io.NopCloser(strings.NewReader("hello"))
+	drag.Offer(gtx, mime, reader)
 	r.Frame(gtx.Ops)
-	if !ofr.closed {
-		t.Error("offer was not closed")
+	if data != reader {
+		t.Fatal("expected the offered reader")
 	}
-}
-
-// offer satisfies io.ReadCloser for use in data transfers.
-type offer struct {
-	data   string
-	closed bool
-}
-
-func (*offer) Read([]byte) (int, error) { return 0, nil }
-
-func (o *offer) Close() error {
-	o.closed = true
-	return nil
+	data.Close()
+	r.EndDrag()
 }

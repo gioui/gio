@@ -1244,8 +1244,6 @@ func (w *window) EditorStateChanged(old, new editorState) {
 	})
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {}
-
 func (w *window) ShowTextInput(show bool) {
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		if show {
@@ -1404,6 +1402,8 @@ func newWindow(window *callbacks, options []Option) {
 	mainWindow.in <- windowAndConfig{window, options}
 	<-mainWindow.windows
 }
+
+func (w *window) SetDropTypes([]string) {}
 
 func (w *window) WriteClipboard(c clipboardContent) {
 	runInJVM(javaVM(), func(env *C.JNIEnv) {

@@ -5,7 +5,6 @@ package input
 import (
 	"fmt"
 	"image"
-	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -926,275 +925,41 @@ func TestEllipse(t *testing.T) {
 	assertEventPointerTypeSequence(t, events(&r, -1, f), pointer.Press)
 }
 
-func TestTransfer(t *testing.T) {
-	srcArea := image.Rect(0, 0, 20, 20)
-	tgtArea := srcArea.Add(image.Pt(40, 0))
-	setup := func(r *Router, ops *op.Ops, srcType, tgtType string) (src, tgt event.Tag) {
-		src, tgt = new(int), new(int)
-		events(r, -1, transfer.SourceFilter{Target: src, Type: srcType})
-		events(r, -1, transfer.TargetFilter{Target: tgt, Type: tgtType})
-
-		srcStack := clip.Rect(srcArea).Push(ops)
-		event.Op(ops, src)
-		srcStack.Pop()
-
-		tgt1Stack := clip.Rect(tgtArea).Push(ops)
-		event.Op(ops, tgt)
-		tgt1Stack.Pop()
-
-		return src, tgt
-	}
-
-	t.Run("drop on no target", func(t *testing.T) {
-		ops := new(op.Ops)
-		var r Router
-		src, tgt := setup(&r, ops, "file", "file")
-		r.Frame(ops)
-		// Initiate a drag.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Press,
-			},
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Move,
-			},
-		)
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"}))
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "file"}), transfer.InitiateEvent{})
-
-		// Drop.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(30, 10),
-				Kind:     pointer.Move,
-			},
-			pointer.Event{
-				Position: f32.Pt(30, 10),
-				Kind:     pointer.Release,
-			},
-		)
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"}), transfer.CancelEvent{})
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "file"}), transfer.CancelEvent{})
-	})
-
-	t.Run("drag with valid and invalid targets", func(t *testing.T) {
-		ops := new(op.Ops)
-		var r Router
-		src, tgt1 := setup(&r, ops, "file", "file")
-		tgt2 := new(int)
-		events(&r, -1, transfer.TargetFilter{Target: tgt2, Type: "nofile"})
-		stack := clip.Rect(tgtArea).Push(ops)
-		event.Op(ops, tgt2)
-		stack.Pop()
-		r.Frame(ops)
-		// Initiate a drag.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Press,
-			},
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Move,
-			},
-		)
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"}))
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt1, Type: "file"}), transfer.InitiateEvent{})
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt2, Type: "nofile"}))
-	})
-
-	t.Run("drop on invalid target", func(t *testing.T) {
-		ops := new(op.Ops)
-		var r Router
-		src, tgt := setup(&r, ops, "file", "nofile")
-		r.Frame(ops)
-		// Drag.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Press,
-			},
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Move,
-			},
-		)
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"}))
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "nofile"}))
-
-		// Drop.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(40, 10),
-				Kind:     pointer.Release,
-			},
-		)
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"}), transfer.CancelEvent{})
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "nofile"}))
-	})
-
-	t.Run("drop on valid target", func(t *testing.T) {
-		ops := new(op.Ops)
-		var r Router
-		src, tgt := setup(&r, ops, "file", "file")
-		// Make the target also a source. This should have no effect.
-		events(&r, -1, transfer.SourceFilter{Target: tgt, Type: "file"})
-		r.Frame(ops)
-		// Drag.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Press,
-			},
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Move,
-			},
-		)
-		assertEventSequence(t, events(&r, 1, transfer.TargetFilter{Target: tgt, Type: "file"}), transfer.InitiateEvent{})
-
-		// Drop.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(40, 10),
-				Kind:     pointer.Release,
-			},
-		)
-		assertEventSequence(t, events(&r, 1, transfer.SourceFilter{Target: src, Type: "file"}), transfer.RequestEvent{Type: "file"})
-
-		// Offer valid type and data.
-		ofr := &offer{data: "hello"}
-		r.Source().Execute(transfer.OfferCmd{Tag: src, Type: "file", Data: ofr})
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"}), transfer.CancelEvent{})
-		evs := events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "file"})
-		if len(evs) != 2 {
-			t.Fatalf("unexpected number of events: %d, want 2", len(evs))
-		}
-		assertEventSequence(t, evs[1:], transfer.CancelEvent{})
-		dataEvent, ok := evs[0].(transfer.DataEvent)
-		if !ok {
-			t.Fatalf("unexpected event type: %T, want %T", dataEvent, transfer.DataEvent{})
-		}
-		if got, want := dataEvent.Type, "file"; got != want {
-			t.Fatalf("got %s; want %s", got, want)
-		}
-		if got, want := dataEvent.Open(), ofr; got != want {
-			t.Fatalf("got %v; want %v", got, want)
-		}
-
-		// Drag and drop complete.
-		if ofr.closed {
-			t.Error("offer closed prematurely")
-		}
-	})
-
-	t.Run("drop on valid target, DataEvent not used", func(t *testing.T) {
-		ops := new(op.Ops)
-		var r Router
-		src, tgt := setup(&r, ops, "file", "file")
-		// Make the target also a source. This should have no effect.
-		events(&r, -1, transfer.SourceFilter{Target: tgt, Type: "file"})
-		r.Frame(ops)
-		// Drag.
-		r.Queue(
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Press,
-			},
-			pointer.Event{
-				Position: f32.Pt(10, 10),
-				Kind:     pointer.Move,
-			},
-			pointer.Event{
-				Position: f32.Pt(40, 10),
-				Kind:     pointer.Release,
-			},
-		)
-		ofr := &offer{data: "hello"}
-		events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"})
-		events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "file"})
-		r.Frame(ops)
-		r.Source().Execute(transfer.OfferCmd{Tag: src, Type: "file", Data: ofr})
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "file"}), transfer.CancelEvent{})
-		// Ignore DataEvent and verify that the next frame closes it as unused.
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "file"})[1:], transfer.CancelEvent{})
-		r.Frame(ops)
-		if !ofr.closed {
-			t.Error("offer was not closed")
-		}
-	})
-
-	t.Run("source types change during drag", func(t *testing.T) {
-		var r Router
-		var ops op.Ops
-		src, tgt := setup(&r, &ops, "text/plain", "text/plain")
-		r.Frame(&ops)
-		r.Queue(
-			pointer.Event{Kind: pointer.Press, Position: f32.Pt(10, 10)},
-			pointer.Event{Kind: pointer.Move, Position: f32.Pt(10, 10)},
-		)
-		assertEventSequence(t, events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "text/plain"}), transfer.InitiateEvent{})
-		events(&r, -1, transfer.SourceFilter{Target: src, Type: "image/png"})
-		events(&r, -1, transfer.TargetFilter{Target: tgt, Type: "image/png"})
-		r.Frame(&ops)
-		r.Queue(pointer.Event{Kind: pointer.Release, Position: f32.Pt(40, 10)})
-		assertEventSequence(t, events(&r, -1, transfer.SourceFilter{Target: src, Type: "image/png"}), transfer.RequestEvent{Type: "image/png"})
-	})
-
-	t.Run("external drop while awaiting internal data", func(t *testing.T) {
-		var r Router
-		var ops op.Ops
-		src, tgt := setup(&r, &ops, "file", "file")
-		source := transfer.SourceFilter{Target: src, Type: "file"}
-		target := transfer.TargetFilter{Target: tgt, Type: "file"}
-		r.Frame(&ops)
-		r.Queue(
-			pointer.Event{Kind: pointer.Press, Position: f32.Pt(10, 10)},
-			pointer.Event{Kind: pointer.Move, Position: f32.Pt(10, 10)},
-			pointer.Event{Kind: pointer.Release, Position: f32.Pt(40, 10)},
-		)
-		assertEventSequence(t, events(&r, -1, source), transfer.RequestEvent{Type: "file"})
-		assertEventSequence(t, events(&r, -1, target), transfer.InitiateEvent{})
-		r.Queue(DropEvent{
-			Position: f32.Pt(40, 10),
-			Type:     "file",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(strings.NewReader("external"))
-			},
+func TestLocalDragDisabled(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		source pointer.Source
+	}{
+		{name: "touch", source: pointer.Touch},
+		{name: "platform without drag", source: pointer.Mouse},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var r Router
+			var ops op.Ops
+			var source, target int
+			sourceFilter := transfer.SourceFilter{Target: &source, Type: "text/plain"}
+			targetFilter := transfer.TargetFilter{Target: &target, Type: "text/plain"}
+			hoverFilter := pointer.Filter{Target: &source, Kinds: pointer.Enter | pointer.Press | pointer.Drag | pointer.Release}
+			for _, filter := range []event.Filter{sourceFilter, targetFilter, hoverFilter} {
+				r.Event(filter)
+			}
+			area := clip.Rect(image.Rect(0, 0, 10, 10)).Push(&ops)
+			event.Op(&ops, &source)
+			area.Pop()
+			area = clip.Rect(image.Rect(20, 0, 30, 10)).Push(&ops)
+			event.Op(&ops, &target)
+			area.Pop()
+			r.Frame(&ops)
+			r.Queue(
+				pointer.Event{Kind: pointer.Press, Source: test.source, Buttons: pointer.ButtonPrimary, Position: f32.Pt(5, 5)},
+				pointer.Event{Kind: pointer.Move, Source: test.source, Buttons: pointer.ButtonPrimary, Position: f32.Pt(5, 5)},
+				pointer.Event{Kind: pointer.Move, Source: test.source, Buttons: pointer.ButtonPrimary, Position: f32.Pt(25, 5)},
+				pointer.Event{Kind: pointer.Release, Source: test.source, Buttons: pointer.ButtonPrimary, Position: f32.Pt(25, 5)},
+			)
+			assertEventSequence(t, events(&r, -1, sourceFilter))
+			assertEventSequence(t, events(&r, -1, targetFilter))
 		})
-		assertEventSequence(t, events(&r, -1, source))
-		evs := events(&r, -1, target)
-		if len(evs) != 3 {
-			t.Fatalf("received %v; want initiate, data, cancel", evs)
-		}
-		assertEventSequence(t, evs[:1], transfer.InitiateEvent{})
-		assertEventSequence(t, evs[2:], transfer.CancelEvent{})
-		reader := evs[1].(transfer.DataEvent).Open()
-		data, err := io.ReadAll(reader)
-		if err := reader.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err != nil || string(data) != "external" {
-			t.Fatalf("external data = %q, %v", data, err)
-		}
-		r.Frame(&ops)
-		ofr := &offer{data: "internal"}
-		r.Source().Execute(transfer.OfferCmd{Tag: src, Type: "file", Data: ofr})
-		assertEventSequence(t, events(&r, -1, source), transfer.CancelEvent{})
-		evs = events(&r, -1, target)
-		if len(evs) != 2 {
-			t.Fatalf("received %v; want data, cancel", evs)
-		}
-		assertEventSequence(t, evs[1:], transfer.CancelEvent{})
-		if got := evs[0].(transfer.DataEvent).Open(); got != ofr {
-			t.Fatalf("internal reader = %v; want %v", got, ofr)
-		}
-		if err := ofr.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
+	}
 }
 
 func TestDeferredInputOp(t *testing.T) {

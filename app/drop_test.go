@@ -3,9 +3,11 @@
 package app
 
 import (
+	stdcontext "context"
 	"io"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"gioui.org/f32"
 )
@@ -35,22 +37,48 @@ func TestFileDropEvent(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			pos := f32.Pt(12, 34)
 			e := fileDropEvent(pos, test.paths)
-			if e.Type != "text/uri-list" || e.Position != pos {
+			if !e.Drop || e.Type != fileDropType || e.Position != pos {
 				t.Fatalf("unexpected drop: %#v", e)
 			}
-			// Replaying the event must not reuse an exhausted reader.
-			for range 2 {
-				r := e.Open()
-				data, err := io.ReadAll(r)
-				if err := r.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if string(data) != test.want {
-					t.Fatalf("got %q, want %q", data, test.want)
-				}
+			reader := e.Open()
+			defer reader.Close()
+			data, err := io.ReadAll(reader)
+			if err != nil || string(data) != test.want {
+				t.Fatalf("got %q, %v; want %q", data, err, test.want)
+			}
+		})
+	}
+}
+
+func TestCancelDragCopy(t *testing.T) {
+	for _, blocked := range []string{"read", "write"} {
+		t.Run(blocked, func(t *testing.T) {
+			src, producer := io.Pipe()
+			consumer, dst := io.Pipe()
+			defer producer.Close()
+			defer consumer.Close()
+			ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				copyDragData(ctx, dst, src)
+				close(done)
+			}()
+			if _, err := producer.Write([]byte("ab")); err != nil {
+				t.Fatal(err)
+			}
+			read := 2
+			if blocked == "write" {
+				read = 1
+			}
+			if _, err := io.ReadFull(consumer, make([]byte, read)); err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("drag copy did not stop on cancellation")
 			}
 		})
 	}
