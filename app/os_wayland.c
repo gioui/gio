@@ -6,6 +6,7 @@
 #include "wayland_xdg_shell.h"
 #include "wayland_xdg_decoration.h"
 #include "wayland_text_input.h"
+#include "wayland_fractional_scale.h"
 #include "_cgo_export.h"
 
 const struct wl_registry_listener gio_registry_listener = {
@@ -57,6 +58,10 @@ const struct xdg_wm_base_listener gio_xdg_wm_base_listener = {
 
 const struct wl_callback_listener gio_callback_listener = {
 	.done = gio_onFrameDone,
+};
+
+const struct wp_fractional_scale_v1_listener gio_fractional_scale_listener = {
+	.preferred_scale = gio_onPreferredScale,
 };
 
 const struct wl_seat_listener gio_seat_listener = {

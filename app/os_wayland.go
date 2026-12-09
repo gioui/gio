@@ -43,9 +43,17 @@ import (
 //go:generate wayland-scanner client-header /usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml wayland_xdg_decoration.h
 //go:generate wayland-scanner private-code /usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml wayland_xdg_decoration.c
 
+//go:generate wayland-scanner client-header /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml wayland_fractional_scale.h
+//go:generate wayland-scanner private-code /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml wayland_fractional_scale.c
+
+//go:generate wayland-scanner client-header /usr/share/wayland-protocols/stable/viewporter/viewporter.xml wayland_viewporter.h
+//go:generate wayland-scanner private-code /usr/share/wayland-protocols/stable/viewporter/viewporter.xml wayland_viewporter.c
+
 //go:generate sed -i "1s;^;//go:build ((linux \\&\\& !android) || freebsd) \\&\\& !nowayland\\n\\n;" wayland_xdg_shell.c
 //go:generate sed -i "1s;^;//go:build ((linux \\&\\& !android) || freebsd) \\&\\& !nowayland\\n\\n;" wayland_xdg_decoration.c
 //go:generate sed -i "1s;^;//go:build ((linux \\&\\& !android) || freebsd) \\&\\& !nowayland\\n\\n;" wayland_text_input.c
+//go:generate sed -i "1s;^;//go:build ((linux \\&\\& !android) || freebsd) \\&\\& !nowayland\\n\\n;" wayland_fractional_scale.c
+//go:generate sed -i "1s;^;//go:build ((linux \\&\\& !android) || freebsd) \\&\\& !nowayland\\n\\n;" wayland_viewporter.c
 
 /*
 #cgo linux pkg-config: wayland-client wayland-cursor
@@ -59,6 +67,8 @@ import (
 #include "wayland_text_input.h"
 #include "wayland_xdg_shell.h"
 #include "wayland_xdg_decoration.h"
+#include "wayland_fractional_scale.h"
+#include "wayland_viewporter.h"
 
 extern const struct wl_registry_listener gio_registry_listener;
 extern const struct wl_surface_listener gio_surface_listener;
@@ -68,6 +78,7 @@ extern const struct zxdg_toplevel_decoration_v1_listener gio_zxdg_toplevel_decor
 extern const struct xdg_wm_base_listener gio_xdg_wm_base_listener;
 extern const struct wl_callback_listener gio_callback_listener;
 extern const struct wl_surface_listener gio_cursor_surface_listener;
+extern const struct wp_fractional_scale_v1_listener gio_fractional_scale_listener;
 extern const struct wl_seat_listener gio_seat_listener;
 extern const struct wl_pointer_listener gio_pointer_listener;
 extern const struct wl_touch_listener gio_touch_listener;
@@ -90,6 +101,8 @@ type wlDisplay struct {
 	decor             *C.struct_zxdg_decoration_manager_v1
 	seat              *wlSeat
 	xkb               *xkb.Context
+	viewporter        *C.struct_wp_viewporter
+	fracScaleMgr      *C.struct_wp_fractional_scale_manager_v1
 
 	// Notification pipe fds.
 	notify struct {
@@ -160,6 +173,8 @@ type window struct {
 	wmSurf     *C.struct_xdg_surface
 	topLvl     *C.struct_xdg_toplevel
 	decor      *C.struct_zxdg_toplevel_decoration_v1
+	viewport   *C.struct_wp_viewport
+	fracScale  *C.struct_wp_fractional_scale_v1
 	ppdp, ppsp float32
 	scroll     struct {
 		time  time.Duration
@@ -179,9 +194,10 @@ type window struct {
 		// such as border resizes and window moves. It
 		// is nil if the pointer is not in a system gesture
 		// area.
-		system *C.struct_wl_cursor
-		surf   *C.struct_wl_surface
-		name   pointer.Cursor
+		system   *C.struct_wl_cursor
+		surf     *C.struct_wl_surface
+		viewport *C.struct_wp_viewport
+		name     pointer.Cursor
 		// size is the size theme was loaded for, in pixels. scale is
 		// the buffer scale the compositor prefers for surf, or 0 to
 		// use the window scale.
@@ -414,6 +430,11 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 		return nil, errors.New("wayland: wl_compositor_create_surface failed")
 	}
 	callbackStore(unsafe.Pointer(w.surf), w)
+	if d.viewporter != nil && d.fracScaleMgr != nil {
+		w.viewport = C.wp_viewporter_get_viewport(d.viewporter, w.surf)
+		w.fracScale = C.wp_fractional_scale_manager_v1_get_fractional_scale(d.fracScaleMgr, w.surf)
+		C.wp_fractional_scale_v1_add_listener(w.fracScale, &C.gio_fractional_scale_listener, unsafe.Pointer(w.surf))
+	}
 	w.wmSurf = C.xdg_wm_base_get_xdg_surface(d.wm, w.surf)
 	if w.wmSurf == nil {
 		w.destroy()
@@ -705,8 +726,10 @@ func gio_onToplevelDecorationConfigure(data unsafe.Pointer, deco *C.struct_zxdg_
 //export gio_onSurfacePreferredBufferScale
 func gio_onSurfacePreferredBufferScale(data unsafe.Pointer, surf *C.struct_wl_surface, scale C.int32_t) {
 	w := callbackLoad(data).(*window)
-	w.setScale(fracInt(int(scale)))
-	w.draw(true)
+	if w.fracScale == nil {
+		w.setScale(fracInt(int(scale)))
+		w.draw(true)
+	}
 }
 
 //export gio_onCursorPreferredBufferScale
@@ -716,6 +739,13 @@ func gio_onCursorPreferredBufferScale(data unsafe.Pointer, surf *C.struct_wl_sur
 	w.updateCursorScale()
 }
 
+//export gio_onPreferredScale
+func gio_onPreferredScale(data unsafe.Pointer, fs *C.struct_wp_fractional_scale_v1, scale C.uint32_t) {
+	w := callbackLoad(data).(*window)
+	w.setScale(fracScale(scale))
+	w.draw(true)
+}
+
 //export gio_onRegistryGlobal
 func gio_onRegistryGlobal(data unsafe.Pointer, reg *C.struct_wl_registry, name C.uint32_t, cintf *C.char, version C.uint32_t) {
 	d := callbackLoad(data).(*wlDisplay)
@@ -723,6 +753,10 @@ func gio_onRegistryGlobal(data unsafe.Pointer, reg *C.struct_wl_registry, name C
 	case "wl_compositor":
 		// Version 6 for wl_surface.preferred_buffer_scale.
 		d.compositor = (*C.struct_wl_compositor)(C.wl_registry_bind(reg, name, &C.wl_compositor_interface, C.uint32_t(min(version, 6))))
+	case "wp_viewporter":
+		d.viewporter = (*C.struct_wp_viewporter)(C.wl_registry_bind(reg, name, &C.wp_viewporter_interface, 1))
+	case "wp_fractional_scale_manager_v1":
+		d.fracScaleMgr = (*C.struct_wp_fractional_scale_manager_v1)(C.wl_registry_bind(reg, name, &C.wp_fractional_scale_manager_v1_interface, 1))
 	case "wl_seat":
 		if d.seat != nil {
 			break
@@ -1257,13 +1291,24 @@ func (w *window) setCursor(pointer *C.struct_wl_pointer, serial C.uint32_t) {
 		return
 	}
 	// A theme may lack the requested size, and a buffer size that isn't
-	// a multiple of the buffer scale is a protocol error.
+	// a multiple of the buffer scale is a protocol error. Such images
+	// are scaled with a viewport.
 	scale := C.uint(w.cursorScale())
+	bufScale, hsScale := scale, scale
 	if img.width%scale != 0 || img.height%scale != 0 {
-		scale = 1
+		bufScale, hsScale = 1, 1
+		if w.disp.viewporter != nil {
+			if w.cursor.viewport == nil {
+				w.cursor.viewport = C.wp_viewporter_get_viewport(w.disp.viewporter, w.cursor.surf)
+			}
+			C.wp_viewport_set_destination(w.cursor.viewport, C.int32_t(max(1, img.width/scale)), C.int32_t(max(1, img.height/scale)))
+			hsScale = scale
+		}
+	} else if w.cursor.viewport != nil {
+		C.wp_viewport_set_destination(w.cursor.viewport, -1, -1)
 	}
-	C.wl_surface_set_buffer_scale(w.cursor.surf, C.int32_t(scale))
-	C.wl_pointer_set_cursor(pointer, serial, w.cursor.surf, C.int32_t(img.hotspot_x/scale), C.int32_t(img.hotspot_y/scale))
+	C.wl_surface_set_buffer_scale(w.cursor.surf, C.int32_t(bufScale))
+	C.wl_pointer_set_cursor(pointer, serial, w.cursor.surf, C.int32_t(img.hotspot_x/hsScale), C.int32_t(img.hotspot_y/hsScale))
 	C.wl_surface_attach(w.cursor.surf, buf, 0, 0)
 	C.wl_surface_damage(w.cursor.surf, 0, 0, C.int32_t(img.width), C.int32_t(img.height))
 	C.wl_surface_commit(w.cursor.surf)
@@ -1611,11 +1656,20 @@ func (w *window) destroy() {
 		C.wl_callback_destroy(w.lastFrameCallback)
 		w.lastFrameCallback = nil
 	}
+	if w.cursor.viewport != nil {
+		C.wp_viewport_destroy(w.cursor.viewport)
+	}
 	if w.cursor.surf != nil {
 		C.wl_surface_destroy(w.cursor.surf)
 	}
 	if w.cursor.theme != nil {
 		C.wl_cursor_theme_destroy(w.cursor.theme)
+	}
+	if w.fracScale != nil {
+		C.wp_fractional_scale_v1_destroy(w.fracScale)
+	}
+	if w.viewport != nil {
+		C.wp_viewport_destroy(w.viewport)
 	}
 	if w.topLvl != nil {
 		C.xdg_toplevel_destroy(w.topLvl)
@@ -1975,7 +2029,9 @@ func (w *window) updateOpaqueRegion() {
 
 func (w *window) setScale(scale fracScale) {
 	w.scale = scale
-	C.wl_surface_set_buffer_scale(w.surf, C.int32_t(scale.Floor()))
+	if w.viewport == nil {
+		C.wl_surface_set_buffer_scale(w.surf, C.int32_t(scale.Floor()))
+	}
 	w.updateCursorScale()
 }
 
@@ -2005,6 +2061,9 @@ func (w *window) draw(sync bool) {
 	size, cfg := w.getConfig()
 	if cfg == (unit.Metric{}) {
 		return
+	}
+	if w.viewport != nil && w.size.X > 0 && w.size.Y > 0 {
+		C.wp_viewport_set_destination(w.viewport, C.int32_t(w.size.X), C.int32_t(w.size.Y))
 	}
 	if size != w.config.Size {
 		w.config.Size = size
@@ -2234,6 +2293,12 @@ func (d *wlDisplay) destroy() {
 	}
 	if d.wm != nil {
 		C.xdg_wm_base_destroy(d.wm)
+	}
+	if d.viewporter != nil {
+		C.wp_viewporter_destroy(d.viewporter)
+	}
+	if d.fracScaleMgr != nil {
+		C.wp_fractional_scale_manager_v1_destroy(d.fracScaleMgr)
 	}
 	if d.reg != nil {
 		C.wl_registry_destroy(d.reg)
