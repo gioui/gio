@@ -14,9 +14,24 @@ const struct wl_registry_listener gio_registry_listener = {
 	.global_remove = gio_onRegistryGlobalRemove
 };
 
+static void surface_output(void *data, struct wl_surface *surf, struct wl_output *output) {
+}
+
+static void surface_transform(void *data, struct wl_surface *surf, uint32_t transform) {
+}
+
 const struct wl_surface_listener gio_surface_listener = {
-	.enter = gio_onSurfaceEnter,
-	.leave = gio_onSurfaceLeave,
+	.enter = surface_output,
+	.leave = surface_output,
+	.preferred_buffer_scale = gio_onSurfacePreferredBufferScale,
+	.preferred_buffer_transform = surface_transform,
+};
+
+const struct wl_surface_listener gio_cursor_surface_listener = {
+	.enter = surface_output,
+	.leave = surface_output,
+	.preferred_buffer_scale = gio_onCursorPreferredBufferScale,
+	.preferred_buffer_transform = surface_transform,
 };
 
 const struct xdg_surface_listener gio_xdg_surface_listener = {
@@ -42,14 +57,6 @@ const struct xdg_wm_base_listener gio_xdg_wm_base_listener = {
 
 const struct wl_callback_listener gio_callback_listener = {
 	.done = gio_onFrameDone,
-};
-
-const struct wl_output_listener gio_output_listener = {
-	// Cast away const parameter.
-	.geometry = (void (*)(void *, struct wl_output *, int32_t,  int32_t,  int32_t,  int32_t,  int32_t,  const char *, const char *, int32_t))gio_onOutputGeometry,
-	.mode = gio_onOutputMode,
-	.done = gio_onOutputDone,
-	.scale = gio_onOutputScale,
 };
 
 const struct wl_seat_listener gio_seat_listener = {
