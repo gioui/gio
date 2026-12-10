@@ -674,11 +674,6 @@ func gio_onSurfaceEnter(data unsafe.Pointer, surf *C.struct_wl_surface, output *
 		conf.windows = append(conf.windows, w)
 	}
 	w.updateOutputs()
-	if w.config.Mode == Minimized {
-		// Minimized window got brought back up: it is no longer so.
-		w.config.Mode = Windowed
-		w.ProcessEvent(ConfigEvent{Config: w.config})
-	}
 }
 
 //export gio_onSurfaceLeave
@@ -1109,22 +1104,21 @@ func (w *window) Configure(options []Option) {
 	switch cnf.Mode {
 	case Fullscreen:
 		switch prev.Mode {
-		case Minimized, Fullscreen:
+		case Fullscreen:
 		default:
 			w.config.Mode = Fullscreen
 			w.wsize = w.config.Size
 			C.xdg_toplevel_set_fullscreen(w.topLvl, nil)
 		}
 	case Minimized:
-		switch prev.Mode {
-		case Minimized, Fullscreen:
-		default:
-			w.config.Mode = Minimized
+		// Wayland doesn't tell whether a window is minimized, so the
+		// mode stays as it is.
+		if prev.Mode != Fullscreen {
 			C.xdg_toplevel_set_minimized(w.topLvl)
 		}
 	case Maximized:
 		switch prev.Mode {
-		case Minimized, Fullscreen:
+		case Fullscreen:
 		default:
 			w.config.Mode = Maximized
 			w.wsize = w.config.Size
@@ -1137,8 +1131,6 @@ func (w *window) Configure(options []Option) {
 			w.config.Mode = Windowed
 			w.size = w.wsize.Div(w.scale)
 			C.xdg_toplevel_unset_fullscreen(w.topLvl)
-		case Minimized:
-			w.config.Mode = Windowed
 		case Maximized:
 			w.config.Mode = Windowed
 			w.size = w.wsize.Div(w.scale)
