@@ -327,21 +327,52 @@ func (e *textView) PaintSelection(gtx layout.Context, material op.CallOp) {
 // PaintText clips and paints the visible text glyph outlines using the provided
 // material to fill the glyphs.
 func (e *textView) PaintText(gtx layout.Context, material op.CallOp) {
-	m := op.Record(gtx.Ops)
+	e.paintText(gtx, material, true)
+}
+
+// PaintSelectedText paints text using material, then repaints the selected
+// regions with selectedMaterial. A zero selectedMaterial is equivalent to
+// PaintText.
+func (e *textView) PaintSelectedText(gtx layout.Context, material, selectedMaterial op.CallOp) {
+	if selectedMaterial == (op.CallOp{}) || e.caret.start == e.caret.end {
+		e.paintText(gtx, material, true)
+		return
+	}
+	e.paintText(gtx, material, true)
+
+	localViewport := image.Rectangle{Max: e.viewSize}
+	docViewport := localViewport.Add(e.scrollOff)
+	e.regions = e.index.locate(docViewport, e.caret.start, e.caret.end, e.regions)
+	for _, region := range e.regions {
+		viewport := region.Bounds.Add(e.scrollOff).Intersect(docViewport)
+		if !viewport.Empty() {
+			e.paintTextViewport(gtx, selectedMaterial, false, viewport)
+		}
+	}
+}
+
+func (e *textView) paintText(gtx layout.Context, material op.CallOp, paintBitmaps bool) {
 	viewport := image.Rectangle{
 		Min: e.scrollOff,
 		Max: e.viewSize.Add(e.scrollOff),
 	}
+	e.paintTextViewport(gtx, material, paintBitmaps, viewport)
+}
+
+func (e *textView) paintTextViewport(gtx layout.Context, material op.CallOp, paintBitmaps bool, viewport image.Rectangle) {
+	m := op.Record(gtx.Ops)
 	it := textIterator{
-		viewport: viewport,
-		material: material,
+		viewport:     viewport,
+		material:     material,
+		paintBitmaps: paintBitmaps,
 	}
 
+	lineIndex := sort.Search(len(e.index.lines), func(i int) bool {
+		line := e.index.lines[i]
+		return line.descent.Ceil()+line.yOff >= viewport.Min.Y
+	})
 	startGlyph := 0
-	for _, line := range e.index.lines {
-		if line.descent.Ceil()+line.yOff >= viewport.Min.Y {
-			break
-		}
+	for _, line := range e.index.lines[:lineIndex] {
 		startGlyph += line.glyphs
 	}
 	var glyphs [32]text.Glyph
@@ -354,9 +385,13 @@ func (e *textView) PaintText(gtx layout.Context, material op.CallOp) {
 	}
 
 	call := m.Stop()
-	viewport.Min = viewport.Min.Add(it.padding.Min)
-	viewport.Max = viewport.Max.Add(it.padding.Max)
-	defer clip.Rect(viewport.Sub(e.scrollOff)).Push(gtx.Ops).Pop()
+	clipBounds := viewport
+	if paintBitmaps {
+		clipBounds.Min = clipBounds.Min.Add(it.padding.Min)
+		clipBounds.Max = clipBounds.Max.Add(it.padding.Max)
+	}
+	defer clip.Rect(clipBounds.Sub(e.scrollOff)).Push(gtx.Ops).Pop()
+	defer op.Offset(it.viewport.Min.Sub(e.scrollOff)).Push(gtx.Ops).Pop()
 	call.Add(gtx.Ops)
 }
 
