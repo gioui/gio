@@ -1529,6 +1529,7 @@ func (d *wlDisplay) dispatch() error {
 	dispFd := &pollfds[0]
 	if ret, err := C.wl_display_flush(d.disp); ret < 0 {
 		if err != syscall.EAGAIN {
+			C.wl_display_cancel_read(d.disp)
 			return fmt.Errorf("wayland: wl_display_flush failed: %v", err)
 		}
 		// EAGAIN means the output buffer was full. Poll for
