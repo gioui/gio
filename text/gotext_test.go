@@ -1,6 +1,7 @@
 package text
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"slices"
@@ -9,6 +10,7 @@ import (
 
 	nsareg "eliasnaur.com/font/noto/sans/arabic/regular"
 	"github.com/go-text/typesetting/font"
+	"github.com/go-text/typesetting/language"
 	"github.com/go-text/typesetting/shaping"
 	"golang.org/x/image/font/gofont/goregular"
 	"golang.org/x/image/math/fixed"
@@ -558,5 +560,52 @@ func TestGlyphIDPacking(t *testing.T) {
 				t.Errorf("expected gid %d, got %d", tc.gid, actualGID)
 			}
 		})
+	}
+}
+
+// TestGlyphOriginOffset checks that Shape places a glyph at its dot plus its
+// shaping offset, as documented for Glyph.Offset. Diacritics such as the Arabic
+// kasra are positioned that way: their offset moves them back over the letter
+// they belong to, so a sign error puts them past the end of the word.
+func TestGlyphOriginOffset(t *testing.T) {
+	face, err := font.ParseTTF(bytes.NewReader(nsareg.TTF))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shaper shaping.HarfbuzzShaper
+	const text = "\u0628\u0650" // beh followed by a kasra.
+	out := shaper.Shape(shaping.Input{
+		Text:      []rune(text),
+		RunStart:  0,
+		RunEnd:    len([]rune(text)),
+		Direction: 1,
+		Face:      face,
+		Size:      fixed.I(24),
+		Language:  language.NewLanguage("ar"),
+		Script:    language.Arabic,
+	})
+	if len(out.Glyphs) != 2 {
+		t.Skipf("font shapes %q into %d glyphs, want 2", text, len(out.Glyphs))
+	}
+	// Every glyph of this word belongs to the same cluster, so a correct
+	// offset must keep the mark inside the advance of the word.
+	var width fixed.Int26_6
+	for _, g := range out.Glyphs {
+		width += g.Advance
+	}
+	var dot fixed.Int26_6
+	checked := false
+	for _, g := range out.Glyphs {
+		if g.XOffset != 0 {
+			checked = true
+			x := glyphOrigin(Glyph{X: dot, Offset: fixed.Point26_6{X: g.XOffset, Y: g.YOffset}}, 0).X
+			if hi := fixedToFloat(width); x < 0 || x > hi {
+				t.Errorf("mark placed at %v, outside its word [0, %v]", x, hi)
+			}
+		}
+		dot += g.Advance
+	}
+	if !checked {
+		t.Skipf("font places no glyph of %q by offset", text)
 	}
 }
