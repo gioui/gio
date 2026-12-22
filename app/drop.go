@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bytes"
 	"io"
 	"net/url"
 	"path/filepath"
@@ -11,6 +12,9 @@ import (
 	"gioui.org/f32"
 	"gioui.org/io/input"
 )
+
+// fileDropType is the MIME type of dropped files: a list of their URIs.
+const fileDropType = "text/uri-list"
 
 func fileDropEvent(pos f32.Point, paths []string) input.DropEvent {
 	var data strings.Builder
@@ -30,12 +34,17 @@ func fileDropEvent(pos f32.Point, paths []string) input.DropEvent {
 		data.WriteString(u.String())
 		data.WriteString("\r\n")
 	}
-	list := data.String()
+	return uriListDropEvent(pos, []byte(data.String()))
+}
+
+// uriListDropEvent is the drop of a text/uri-list as another application
+// sent it.
+func uriListDropEvent(pos f32.Point, list []byte) input.DropEvent {
 	return input.DropEvent{
 		Position: pos,
-		Type:     "text/uri-list",
+		Type:     fileDropType,
 		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(list))
+			return io.NopCloser(bytes.NewReader(list))
 		},
 	}
 }
