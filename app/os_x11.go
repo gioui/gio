@@ -30,7 +30,9 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,6 +101,22 @@ type x11Window struct {
 		wmStateMaximizedHorz C.Atom
 		// _NET_WM_STATE_MAXIMIZED_VERT
 		wmStateMaximizedVert C.Atom
+		// The XDND protocol's atoms, for files dropped on the window.
+		xdndAware, xdndEnter, xdndPosition, xdndStatus, xdndLeave, xdndDrop,
+		xdndFinished, xdndSelection, xdndTypeList, xdndActionCopy C.Atom
+		// "text/uri-list"
+		uriList C.Atom
+	}
+	// fileDrop reports whether files dropped on the window are taken.
+	fileDrop bool
+	// xdnd is the drag over the window from another application.
+	xdnd struct {
+		// source is the dragging window, 0 when there is no drag.
+		source C.Window
+		// accept reports whether the drag offers files and they are taken.
+		accept bool
+		// pos is the drag's position in the window, in pixels.
+		pos f32.Point
 	}
 	metric unit.Metric
 	notify struct {
@@ -334,7 +352,163 @@ func (w *x11Window) SetCursor(cursor pointer.Cursor) {
 	C.XDefineCursor(w.x, w.xw, c)
 }
 
-func (w *x11Window) SetFileDropEnabled(enabled bool) {}
+// xdndVersion is the version of the XDND protocol the window speaks.
+const xdndVersion = 5
+
+func (w *x11Window) SetFileDropEnabled(enabled bool) {
+	w.fileDrop = enabled
+	if !enabled {
+		C.XDeleteProperty(w.x, w.xw, w.atoms.xdndAware)
+		return
+	}
+	version := C.long(xdndVersion)
+	C.XChangeProperty(w.x, w.xw, w.atoms.xdndAware, C.XA_ATOM, 32, C.PropModeReplace,
+		(*C.uchar)(unsafe.Pointer(&version)), 1)
+}
+
+// xdndMessage handles a message of the XDND protocol, and reports whether
+// it was one.
+func (w *x11Window) xdndMessage(cevt *C.XClientMessageEvent) bool {
+	data := (*[5]C.long)(unsafe.Pointer(&cevt.data))
+	source := C.Window(data[0])
+	switch C.Atom(cevt.message_type) {
+	case w.atoms.xdndEnter:
+		w.xdnd.source = source
+		types := []C.Atom{C.Atom(data[2]), C.Atom(data[3]), C.Atom(data[4])}
+		if data[1]&1 != 0 {
+			// More than three types: the source lists them all.
+			types = w.atomList(source, w.atoms.xdndTypeList)
+		}
+		w.xdnd.accept = w.fileDrop && slices.Contains(types, w.atoms.uriList)
+	case w.atoms.xdndPosition:
+		if source != w.xdnd.source {
+			break
+		}
+		var x, y C.int
+		var child C.Window
+		C.XTranslateCoordinates(w.x, C.XDefaultRootWindow(w.x), w.xw,
+			C.int(data[2]>>16&0xffff), C.int(data[2]&0xffff), &x, &y, &child)
+		w.xdnd.pos = f32.Pt(float32(x), float32(y))
+		action := C.long(C.None)
+		if w.xdnd.accept {
+			action = C.long(w.atoms.xdndActionCopy)
+		}
+		// Accepting, with an empty rectangle: send a position for every move.
+		w.xdndSend(w.atoms.xdndStatus, [4]C.long{C.long(b2i(w.xdnd.accept)), 0, 0, action})
+	case w.atoms.xdndLeave:
+		if source == w.xdnd.source {
+			w.xdnd.source = 0
+		}
+	case w.atoms.xdndDrop:
+		if source != w.xdnd.source {
+			break
+		}
+		if !w.xdnd.accept {
+			w.xdndFinish(false)
+			break
+		}
+		C.XDeleteProperty(w.x, w.xw, w.atoms.xdndSelection)
+		C.XConvertSelection(w.x, w.atoms.xdndSelection, w.atoms.uriList, w.atoms.xdndSelection, w.xw, C.Time(data[2]))
+	default:
+		return false
+	}
+	return true
+}
+
+// xdndDropped takes the file list a drop's source converted into the
+// selection property, or none if it refused.
+func (w *x11Window) xdndDropped(cevt *C.XSelectionEvent) {
+	if w.xdnd.source == 0 {
+		return
+	}
+	list, ok := []byte(nil), false
+	if cevt.property != C.None {
+		list, ok = w.property(w.xw, w.atoms.xdndSelection)
+		C.XDeleteProperty(w.x, w.xw, w.atoms.xdndSelection)
+	}
+	w.xdndFinish(ok)
+	if ok {
+		w.ProcessEvent(uriListDropEvent(w.xdnd.pos, list))
+	}
+}
+
+// xdndFinish tells the drag's source that the drop is done, and ends the drag.
+func (w *x11Window) xdndFinish(accepted bool) {
+	action := C.long(C.None)
+	if accepted {
+		action = C.long(w.atoms.xdndActionCopy)
+	}
+	w.xdndSend(w.atoms.xdndFinished, [4]C.long{C.long(b2i(accepted)), action})
+	w.xdnd.source = 0
+}
+
+// xdndSend sends an XDND message to the drag's source.
+func (w *x11Window) xdndSend(kind C.Atom, args [4]C.long) {
+	var xev C.XEvent
+	ev := (*C.XClientMessageEvent)(unsafe.Pointer(&xev))
+	*ev = C.XClientMessageEvent{
+		_type:        C.ClientMessage,
+		display:      w.x,
+		window:       w.xdnd.source,
+		message_type: kind,
+		format:       32,
+	}
+	data := (*[5]C.long)(unsafe.Pointer(&ev.data))
+	data[0] = C.long(w.xw)
+	copy(data[1:], args[:])
+	C.XSendEvent(w.x, w.xdnd.source, C.False, C.NoEventMask, &xev)
+}
+
+// property reads a window property of 8-bit items, and reports whether
+// it is there.
+func (w *x11Window) property(win C.Window, prop C.Atom) ([]byte, bool) {
+	var typ C.Atom
+	var format C.int
+	var n, after C.ulong
+	var data *C.uchar
+	if C.XGetWindowProperty(w.x, win, prop, 0, math.MaxInt32/4, C.False, C.AnyPropertyType,
+		&typ, &format, &n, &after, &data) != C.Success {
+		return nil, false
+	}
+	if data == nil {
+		return nil, false
+	}
+	defer C.XFree(unsafe.Pointer(data))
+	if format != 8 {
+		return nil, false
+	}
+	return C.GoBytes(unsafe.Pointer(data), C.int(n)), true
+}
+
+// atomList reads a window property listing atoms.
+func (w *x11Window) atomList(win C.Window, prop C.Atom) []C.Atom {
+	var typ C.Atom
+	var format C.int
+	var n, after C.ulong
+	var data *C.uchar
+	if C.XGetWindowProperty(w.x, win, prop, 0, math.MaxInt32/4, C.False, C.XA_ATOM,
+		&typ, &format, &n, &after, &data) != C.Success || data == nil {
+		return nil
+	}
+	defer C.XFree(unsafe.Pointer(data))
+	if format != 32 {
+		return nil
+	}
+	// Xlib returns 32-bit items as longs.
+	longs := unsafe.Slice((*C.long)(unsafe.Pointer(data)), n)
+	atoms := make([]C.Atom, n)
+	for i, a := range longs {
+		atoms[i] = C.Atom(a)
+	}
+	return atoms
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 func (w *x11Window) ShowTextInput(show bool) {}
 
@@ -755,6 +929,10 @@ func (h *x11EventHandler) handleEvents() bool {
 			// redraw will be done by a later expose event
 		case C.SelectionNotify:
 			cevt := (*C.XSelectionEvent)(unsafe.Pointer(xev))
+			if cevt.selection == w.atoms.xdndSelection {
+				w.xdndDropped(cevt)
+				break
+			}
 			prop := w.atoms.clipboardContent
 			if cevt.property != prop {
 				break
@@ -851,6 +1029,9 @@ func (h *x11EventHandler) handleEvents() bool {
 			}
 		case C.ClientMessage: // extensions
 			cevt := (*C.XClientMessageEvent)(unsafe.Pointer(xev))
+			if w.xdndMessage(cevt) {
+				break
+			}
 			switch *(*C.long)(unsafe.Pointer(&cevt.data)) {
 			case C.long(w.atoms.evDelWindow):
 				if w.closing != nil {
@@ -976,6 +1157,17 @@ func newX11Window(gioWin *callbacks, options []Option) error {
 	w.atoms.wmActiveWindow = w.atom("_NET_ACTIVE_WINDOW", false)
 	w.atoms.wmStateMaximizedHorz = w.atom("_NET_WM_STATE_MAXIMIZED_HORZ", false)
 	w.atoms.wmStateMaximizedVert = w.atom("_NET_WM_STATE_MAXIMIZED_VERT", false)
+	w.atoms.xdndAware = w.atom("XdndAware", false)
+	w.atoms.xdndEnter = w.atom("XdndEnter", false)
+	w.atoms.xdndPosition = w.atom("XdndPosition", false)
+	w.atoms.xdndStatus = w.atom("XdndStatus", false)
+	w.atoms.xdndLeave = w.atom("XdndLeave", false)
+	w.atoms.xdndDrop = w.atom("XdndDrop", false)
+	w.atoms.xdndFinished = w.atom("XdndFinished", false)
+	w.atoms.xdndSelection = w.atom("XdndSelection", false)
+	w.atoms.xdndTypeList = w.atom("XdndTypeList", false)
+	w.atoms.xdndActionCopy = w.atom("XdndActionCopy", false)
+	w.atoms.uriList = w.atom(fileDropType, false)
 
 	// extensions
 	C.XSetWMProtocols(dpy, win, &w.atoms.evDelWindow, 1)
