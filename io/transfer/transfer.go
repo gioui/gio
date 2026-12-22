@@ -19,7 +19,7 @@
 // [DataEvent.Open] returns file URIs separated by CRLF, not file contents.
 // The platform supplies the data.
 //
-// File drops are currently supported on Windows, macOS and X11. These implementations
+// File drops are currently supported on Windows, macOS, X11 and Wayland. These implementations
 // report the drop after the files are released. Targets receive [InitiateEvent]
 // and [CancelEvent] at that point; the selected target also receives [DataEvent].
 package transfer

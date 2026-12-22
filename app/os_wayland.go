@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -139,6 +140,13 @@ type wlSeat struct {
 	source *C.struct_wl_data_source
 	// content is the content belonging to source.
 	content clipboardContent
+
+	// drag is the wl_data_offer of a drag over one of our surfaces.
+	drag *C.struct_wl_data_offer
+	// dragWin is the window drag is over, if it accepted drag.
+	dragWin *window
+	// dragPos is the drag's position in dragWin, in pixels.
+	dragPos f32.Point
 }
 
 type repeatState struct {
@@ -218,6 +226,10 @@ type window struct {
 	inCompositor bool        // window is moving or being resized
 
 	clipReads chan transfer.DataEvent
+	// fileDrop reports whether files dropped on the window are taken.
+	fileDrop bool
+	// drops carries the file lists dropped on the window, once read.
+	drops chan fileDrop
 
 	wakeups chan struct{}
 
@@ -367,6 +379,7 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 		ppsp:      ppdp,
 		wakeups:   make(chan struct{}, 1),
 		clipReads: make(chan transfer.DataEvent, 1),
+		drops:     make(chan fileDrop, 1),
 	}
 	// Default to server-side decorations.
 	if w.decor != nil {
@@ -484,10 +497,10 @@ func gio_onSeatCapabilities(data unsafe.Pointer, seat *C.struct_wl_seat, caps C.
 }
 
 // flushOffers remove all wl_data_offers that isn't the clipboard
-// content.
+// content or the current drag.
 func (s *wlSeat) flushOffers() {
 	for o := range s.offers {
-		if o == s.clipboard {
+		if o == s.clipboard || o == s.drag {
 			continue
 		}
 		// We're only interested in clipboard offers.
@@ -768,19 +781,96 @@ func gio_onDataDeviceOffer(data unsafe.Pointer, dataDev *C.struct_wl_data_device
 func gio_onDataDeviceEnter(data unsafe.Pointer, dataDev *C.struct_wl_data_device, serial C.uint32_t, surf *C.struct_wl_surface, x, y C.wl_fixed_t, id *C.struct_wl_data_offer) {
 	s := callbackLoad(data).(*wlSeat)
 	s.serial = serial
+	s.dropDrag()
+	s.drag = id
 	s.flushOffers()
+	if id == nil || surf == nil {
+		return
+	}
+	w, ok := callbackLoad(unsafe.Pointer(surf)).(*window)
+	if !ok || !w.fileDrop || !slices.Contains(s.offers[id], fileDropType) {
+		C.wl_data_offer_accept(id, serial, nil)
+		C.wl_data_offer_set_actions(id, 0, 0)
+		return
+	}
+	mime := C.CString(fileDropType)
+	defer C.free(unsafe.Pointer(mime))
+	C.wl_data_offer_accept(id, serial, mime)
+	C.wl_data_offer_set_actions(id, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+	s.dragWin = w
+	s.dragPos = f32.Point{X: fromFixed(x) * float32(w.scale), Y: fromFixed(y) * float32(w.scale)}
 }
 
 //export gio_onDataDeviceLeave
 func gio_onDataDeviceLeave(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	s.dropDrag()
 }
 
 //export gio_onDataDeviceMotion
 func gio_onDataDeviceMotion(data unsafe.Pointer, dataDev *C.struct_wl_data_device, t C.uint32_t, x, y C.wl_fixed_t) {
+	s := callbackLoad(data).(*wlSeat)
+	if w := s.dragWin; w != nil {
+		s.dragPos = f32.Point{X: fromFixed(x) * float32(w.scale), Y: fromFixed(y) * float32(w.scale)}
+	}
 }
 
 //export gio_onDataDeviceDrop
 func gio_onDataDeviceDrop(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	w, offer, pos := s.dragWin, s.drag, s.dragPos
+	if w == nil || offer == nil {
+		s.dropDrag()
+		return
+	}
+	// The window owns the offer until the list is read; it finishes and
+	// destroys it then.
+	delete(s.offers, offer)
+	s.drag, s.dragWin = nil, nil
+	r, wr, err := os.Pipe()
+	if err != nil {
+		w.endDrop(offer, false)
+		return
+	}
+	mime := C.CString(fileDropType)
+	C.wl_data_offer_receive(offer, mime, C.int(wr.Fd()))
+	C.free(unsafe.Pointer(mime))
+	// wl_data_offer_receive dups the write end; close ours so the read ends.
+	wr.Close()
+	// Don't let a slow source block the event loop.
+	go func() {
+		defer r.Close()
+		list, err := io.ReadAll(r)
+		w.drops <- fileDrop{offer: offer, pos: pos, list: list, ok: err == nil && len(list) > 0}
+		w.disp.wakeup()
+	}()
+}
+
+// dropDrag destroys the current drag's offer, if any.
+func (s *wlSeat) dropDrag() {
+	if o := s.drag; o != nil {
+		delete(s.offers, o)
+		callbackDelete(unsafe.Pointer(o))
+		C.wl_data_offer_destroy(o)
+	}
+	s.drag, s.dragWin = nil, nil
+}
+
+// fileDrop is a text/uri-list dropped on a window.
+type fileDrop struct {
+	offer *C.struct_wl_data_offer
+	pos   f32.Point
+	list  []byte
+	ok    bool
+}
+
+// endDrop tells the source the drop is done, and destroys its offer.
+func (w *window) endDrop(offer *C.struct_wl_data_offer, ok bool) {
+	if ok {
+		C.wl_data_offer_finish(offer)
+	}
+	callbackDelete(unsafe.Pointer(offer))
+	C.wl_data_offer_destroy(offer)
 }
 
 //export gio_onDataDeviceSelection
@@ -1439,6 +1529,11 @@ func (w *window) dispatch() {
 	case e := <-w.clipReads:
 		w.disp.readClipClose = nil
 		w.ProcessEvent(e)
+	case d := <-w.drops:
+		w.endDrop(d.offer, d.ok)
+		if d.ok {
+			w.ProcessEvent(uriListDropEvent(d.pos, d.list))
+		}
 	case <-w.wakeups:
 		w.w.Invalidate()
 	default:
@@ -2026,7 +2121,9 @@ func (w *window) surface() (*C.struct_wl_surface, int, int) {
 	return w.surf, sz.X, sz.Y
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {}
+func (w *window) SetFileDropEnabled(enabled bool) {
+	w.fileDrop = enabled
+}
 
 func (w *window) ShowTextInput(show bool) {
 	w.textInput = show
