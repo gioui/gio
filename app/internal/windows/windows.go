@@ -7,6 +7,7 @@ package windows
 import (
 	"fmt"
 	"runtime"
+	"structs"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -15,12 +16,14 @@ import (
 )
 
 type CompositionForm struct {
+	_            structs.HostLayout
 	dwStyle      uint32
 	ptCurrentPos Point
 	rcArea       Rect
 }
 
 type CandidateForm struct {
+	_            structs.HostLayout
 	dwIndex      uint32
 	dwStyle      uint32
 	ptCurrentPos Point
@@ -28,10 +31,12 @@ type CandidateForm struct {
 }
 
 type Rect struct {
+	_                        structs.HostLayout
 	Left, Top, Right, Bottom int32
 }
 
 type WndClassEx struct {
+	_             structs.HostLayout
 	CbSize        uint32
 	Style         uint32
 	LpfnWndProc   uintptr
@@ -54,6 +59,7 @@ type Margins struct {
 }
 
 type Msg struct {
+	_        structs.HostLayout
 	Hwnd     syscall.Handle
 	Message  uint32
 	WParam   uintptr
@@ -64,10 +70,12 @@ type Msg struct {
 }
 
 type Point struct {
+	_    structs.HostLayout
 	X, Y int32
 }
 
 type MinMaxInfo struct {
+	_              structs.HostLayout
 	PtReserved     Point
 	PtMaxSize      Point
 	PtMaxPosition  Point
@@ -76,11 +84,13 @@ type MinMaxInfo struct {
 }
 
 type NCCalcSizeParams struct {
+	_     structs.HostLayout
 	Rgrc  [3]Rect
 	LpPos *WindowPos
 }
 
 type WindowPos struct {
+	_               structs.HostLayout
 	HWND            syscall.Handle
 	HWNDInsertAfter syscall.Handle
 	x               int32
@@ -91,6 +101,7 @@ type WindowPos struct {
 }
 
 type WindowPlacement struct {
+	_                structs.HostLayout
 	length           uint32
 	flags            uint32
 	showCmd          uint32
@@ -101,6 +112,7 @@ type WindowPlacement struct {
 }
 
 type MonitorInfo struct {
+	_        structs.HostLayout
 	cbSize   uint32
 	Monitor  Rect
 	WorkArea Rect
@@ -108,6 +120,7 @@ type MonitorInfo struct {
 }
 
 type CopyDataStruct struct {
+	_      structs.HostLayout
 	DwData uintptr
 	CbData uint32
 	LpData uintptr
@@ -163,6 +176,7 @@ const (
 )
 
 type PointerInfo struct {
+	_                     structs.HostLayout
 	PointerType           POINTER_INPUT_TYPE
 	PointerId             uint32
 	FrameId               uint32
