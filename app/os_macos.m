@@ -14,10 +14,67 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 @interface GioWindowDelegate : NSObject<NSWindowDelegate>
 @end
 
-@interface GioView : NSView <CALayerDelegate,NSTextInputClient,NSDraggingDestination>
+@interface GioView : NSView <CALayerDelegate,NSTextInputClient,NSDraggingDestination,NSDraggingSource,NSPasteboardItemDataProvider>
 @property uintptr_t handle;
 @property BOOL presentWithTrans;
+@property (copy) NSArray<NSString *> *dropTypes;
 @end
+
+static NSPasteboardType pasteboardType(NSString *mime) {
+	if ([mime isEqualToString:@"text/plain"]) return NSPasteboardTypeString;
+	if ([mime isEqualToString:@"image/png"]) return NSPasteboardTypePNG;
+	if ([mime isEqualToString:@"text/html"]) return NSPasteboardTypeHTML;
+	return [@"org.gioui.mime." stringByAppendingString:mime];
+}
+
+void gio_setDropTypes(CFTypeRef viewRef, CFTypeRef typesRef) {
+	@autoreleasepool {
+		GioView *view = (__bridge GioView *)viewRef;
+		view.dropTypes = (__bridge NSArray *)typesRef;
+		NSMutableArray *types = [NSMutableArray array];
+		for (NSString *mime in view.dropTypes) {
+			[types addObject:pasteboardType(mime)];
+			if ([mime isEqualToString:@"text/uri-list"]) [types addObjectsFromArray:@[NSPasteboardTypeFileURL, NSFilenamesPboardType]];
+		}
+		[view unregisterDraggedTypes];
+		if (types.count) [view registerForDraggedTypes:types];
+	}
+}
+
+CFTypeRef gio_pasteboardType(CFTypeRef mimeRef) {
+	@autoreleasepool {
+		return (__bridge_retained CFTypeRef)pasteboardType((__bridge NSString *)mimeRef);
+	}
+}
+
+void gio_beginDragSession(CFTypeRef viewRef, CFTypeRef eventRef, CFTypeRef typesRef, CFTypeRef fileListDataRef, CFTypeRef fileURLsRef) {
+	@autoreleasepool {
+		GioView *view = (__bridge GioView *)viewRef;
+		NSEvent *event = (__bridge NSEvent *)eventRef;
+		NSArray<NSString *> *types = (__bridge NSArray *)typesRef;
+		NSPasteboardItem *item = [NSPasteboardItem new];
+		[item setDataProvider:view forTypes:types];
+		NSMutableArray *items = [NSMutableArray arrayWithObject:[[NSDraggingItem alloc] initWithPasteboardWriter:item]];
+		if (fileListDataRef != NULL) {
+			[item setData:(__bridge NSData *)fileListDataRef forType:pasteboardType(@"text/uri-list")];
+		}
+		if (fileURLsRef != NULL) {
+			NSArray<NSString *> *fileURLs = (__bridge NSArray *)fileURLsRef;
+			BOOL first = YES;
+			for (NSString *urlString in fileURLs) {
+				NSURL *url = [NSURL URLWithString:urlString];
+				if (!url) continue;
+				if (first) [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
+				else [items addObject:[[NSDraggingItem alloc] initWithPasteboardWriter:url]];
+				first = NO;
+			}
+		}
+		NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+		NSImage *preview = [NSImage imageNamed:NSImageNameMultipleDocuments];
+		for (NSDraggingItem *dragItem in items) [dragItem setDraggingFrame:NSMakeRect(point.x, point.y, 24, 24) contents:preview];
+		[view beginDraggingSessionWithItems:items event:event source:view];
+	}
+}
 
 @implementation GioWindowDelegate
 - (BOOL)windowShouldClose:(NSWindow *)window {
@@ -79,13 +136,38 @@ static void handleMouse(GioView *view, NSEvent *event, int typ, CGFloat dx, CGFl
 }
 
 @implementation GioView
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+	return NSDragOperationCopy;
+}
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point operation:(NSDragOperation)operation {
+	gio_onDragEnded(self.handle);
+}
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+	return [self draggingUpdated:sender];
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
 	NSPasteboard *pboard = [sender draggingPasteboard];
-	if ([pboard.types containsObject:NSPasteboardTypeFileURL] ||
-	    [pboard.types containsObject:NSFilenamesPboardType]) {
-		return NSDragOperationCopy;
+	NSMutableArray *offered = [NSMutableArray array];
+	if (sender.draggingSourceOperationMask & NSDragOperationCopy) {
+		for (NSString *mime in self.dropTypes) {
+			if ([pboard.types containsObject:pasteboardType(mime)] ||
+			    ([mime isEqualToString:@"text/uri-list"] && ([pboard.types containsObject:NSPasteboardTypeFileURL] || [pboard.types containsObject:NSFilenamesPboardType]))) {
+				[offered addObject:mime];
+			}
+		}
 	}
-	return NSDragOperationNone;
+	NSPoint point = [self convertPoint:sender.draggingLocation fromView:nil];
+	return gio_onPlatformDrag(self.handle, (__bridge CFTypeRef)offered, offered.count, point.x, self.bounds.size.height - point.y)
+		? NSDragOperationCopy : NSDragOperationNone;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+	gio_onPlatformDragExited(self.handle);
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+	[self draggingExited:sender];
 }
 
 - (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
@@ -93,30 +175,40 @@ static void handleMouse(GioView *view, NSEvent *event, int typ, CGFloat dx, CGFl
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+	if ([self draggingUpdated:sender] == NSDragOperationNone) return NO;
+	NSPoint point = [self convertPoint:sender.draggingLocation fromView:nil];
 	NSPasteboard *pboard = [sender draggingPasteboard];
-	NSArray<NSURL *> *urls = [pboard readObjectsForClasses:@[[NSURL class]]
-		options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-	NSMutableArray<NSString *> *paths = [NSMutableArray array];
-	for (NSURL *url in urls) {
-		if (url.isFileURL && url.path.length > 0) {
-			[paths addObject:url.path];
-		}
+	return gio_onDataDrop(self.handle, (__bridge CFTypeRef)pboard, point.x, self.bounds.size.height - point.y);
+}
+
+CFDataRef gio_dropData(CFTypeRef pasteboard, CFTypeRef mime) {
+	@autoreleasepool {
+		NSPasteboard *pboard = (__bridge NSPasteboard *)pasteboard;
+		return (__bridge_retained CFDataRef)[pboard dataForType:pasteboardType((__bridge NSString *)mime)];
 	}
-	if (paths.count == 0 && [pboard.types containsObject:NSFilenamesPboardType]) {
-		NSArray *names = [pboard propertyListForType:NSFilenamesPboardType];
-		for (id name in names) {
-			if ([name isKindOfClass:[NSString class]] && [name length] > 0) {
-				[paths addObject:name];
+}
+
+CFTypeRef gio_dropPaths(CFTypeRef pasteboard) {
+	@autoreleasepool {
+		NSPasteboard *pboard = (__bridge NSPasteboard *)pasteboard;
+		NSArray<NSURL *> *urls = [pboard readObjectsForClasses:@[[NSURL class]]
+			options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+		NSMutableArray<NSString *> *paths = [NSMutableArray array];
+		for (NSURL *url in urls) {
+			if (url.isFileURL && url.path.length > 0) {
+				[paths addObject:url.path];
 			}
 		}
+		if (paths.count == 0 && [pboard.types containsObject:NSFilenamesPboardType]) {
+			NSArray *names = [pboard propertyListForType:NSFilenamesPboardType];
+			for (id name in names) {
+				if ([name isKindOfClass:[NSString class]] && [name length] > 0) {
+					[paths addObject:name];
+				}
+			}
+		}
+		return (__bridge_retained CFTypeRef)paths;
 	}
-	if (paths.count == 0) {
-		return NO;
-	}
-	NSPoint point = [self convertPoint:sender.draggingLocation fromView:nil];
-	gio_onFileDrop(self.handle, (__bridge CFTypeRef)paths, paths.count,
-		point.x, self.bounds.size.height - point.y);
-	return YES;
 }
 
 - (void)setFrameSize:(NSSize)newSize {
@@ -163,6 +255,10 @@ static void handleMouse(GioView *view, NSEvent *event, int typ, CGFloat dx, CGFl
 }
 - (void)mouseDragged:(NSEvent *)event {
 	handleMouse(self, event, MOUSE_MOVE, 0, 0);
+}
+- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+	NSData *data = CFBridgingRelease(gio_readDragData(self.handle, (__bridge CFTypeRef)type));
+	if (data) [item setData:data forType:type];
 }
 - (void)rightMouseDragged:(NSEvent *)event {
 	handleMouse(self, event, MOUSE_MOVE, 0, 0);
