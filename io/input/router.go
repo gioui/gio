@@ -52,9 +52,11 @@ type Router struct {
 	wakeupTime time.Time
 	// Changes queued for next call to Frame.
 	commands []Command
-	// transfers is the pending transfer.DataEvent.Open functions.
-	transfers []io.ReadCloser
-	drops     []*pendingDrop
+	dnd      struct {
+		drops   []*pendingDrop
+		sources []*pendingSource
+		source  event.Tag
+	}
 	// deferring is set if command execution and event delivery is deferred
 	// to the next frame.
 	deferring bool
@@ -69,27 +71,92 @@ type TransferOfferEvent struct {
 
 func (TransferOfferEvent) ImplementsEvent() {}
 
+// TransferRequestEvent requests drag data of Type from Target.
+// Open is called at most once when the source claims the transfer.
+// The router calls Discard, if set, for unclaimed requests.
+//
+// When queued by pointer, the router clears Open in either case.
+type TransferRequestEvent struct {
+	Target  event.Tag
+	Type    string
+	Open    func() io.WriteCloser
+	Discard func()
+}
+
+func (TransferRequestEvent) ImplementsEvent() {}
+
+// TransferDropEvent reports a drop at Position.
+// The router calls Open for the selected MIME type or Discard if
+// the drop is not claimed.
+//
+// When queued by pointer, the router clears Open in either case.
+type TransferDropEvent struct {
+	Position f32.Point
+	Open     func(mime string) io.ReadCloser
+	Discard  func()
+}
+
+func (TransferDropEvent) ImplementsEvent() {}
+
 type pendingDrop struct {
-	transfer.DataEvent
-	reader io.ReadCloser
+	*TransferDropEvent
+	offered []string
+	types   []string
 }
 
-func (q *Router) queueDrop(data transfer.DataEvent) {
-	drop := &pendingDrop{DataEvent: data, reader: data.Open()}
-	drop.Open = drop.take
-	q.drops = append(q.drops, drop)
-	q.processEvent(drop, false)
+func (router *Router) queueDrop(data *TransferDropEvent, offered []string) {
+	drop := &pendingDrop{TransferDropEvent: data, offered: offered}
+	router.dnd.drops = append(router.dnd.drops, drop)
+	router.processEvent(drop, false)
 }
 
-func (drop *pendingDrop) take() io.ReadCloser {
-	reader := drop.reader
-	drop.reader = nil
-	return reader
+func (drop *pendingDrop) take(mime string) io.ReadCloser {
+	if drop.Open == nil || !slices.Contains(drop.types, mime) {
+		return nil
+	}
+	open := drop.Open
+	drop.Open = nil
+	drop.Discard = nil
+	return open(mime)
 }
 
 func (drop *pendingDrop) discard() {
-	if reader := drop.take(); reader != nil {
-		reader.Close()
+	discard := drop.Discard
+	drop.Open = nil
+	drop.Discard = nil
+	if discard != nil {
+		discard()
+	}
+}
+
+type pendingSource struct {
+	*TransferRequestEvent
+}
+
+func (q *Router) queueSourceRequest(req *TransferRequestEvent) {
+	src := &pendingSource{TransferRequestEvent: req}
+	q.processEvent(src, false)
+	if src.Open != nil {
+		q.dnd.sources = append(q.dnd.sources, src)
+	}
+}
+
+func (src *pendingSource) take() io.WriteCloser {
+	open := src.Open
+	src.Open = nil
+	src.Discard = nil
+	if open == nil {
+		return nil
+	}
+	return open()
+}
+
+func (src *pendingSource) discard() {
+	discard := src.Discard
+	src.Open = nil
+	src.Discard = nil
+	if discard != nil {
+		discard()
 	}
 }
 
@@ -345,6 +412,20 @@ func (q *Router) Event(filters ...event.Filter) (event.Event, bool) {
 				change.events = slices.Delete(change.events, j, j+1)
 				// Fast forward state to last matched.
 				q.collapseState(i)
+				switch e := evt.event.(type) {
+				case *pendingDrop:
+					return transfer.TargetEvent{
+						Method:   transfer.Drop,
+						Position: e.Position,
+						Types:    slices.Clone(e.types),
+						Open:     e.take,
+					}, true
+				case *pendingSource:
+					return transfer.SourceEvent{
+						Type: e.Type,
+						Open: e.take,
+					}, true
+				}
 				return evt.event, true
 			}
 		}
@@ -387,22 +468,26 @@ func (q *Router) Frame(frame *op.Ops) {
 			q.changes = append(q.changes[:0], stateChange{state: state})
 		}
 	}
-	for _, rc := range q.transfers {
-		if rc != nil {
-			rc.Close()
-		}
-	}
-	q.transfers = nil
-	retained := q.drops[:0]
-	for _, drop := range q.drops {
+	retained := q.dnd.drops[:0]
+	for _, drop := range q.dnd.drops {
 		if slices.Contains(remaining, event.Event(drop)) {
 			retained = append(retained, drop)
 		} else {
 			drop.discard()
 		}
 	}
-	clear(q.drops[len(retained):])
-	q.drops = retained
+	clear(q.dnd.drops[len(retained):])
+	q.dnd.drops = retained
+	retainedSources := q.dnd.sources[:0]
+	for _, src := range q.dnd.sources {
+		if slices.Contains(remaining, event.Event(src)) {
+			retainedSources = append(retainedSources, src)
+		} else {
+			src.discard()
+		}
+	}
+	clear(q.dnd.sources[len(retainedSources):])
+	q.dnd.sources = retainedSources
 	q.deferring = false
 	for _, h := range q.handlers {
 		h.filter, h.nextFilter = h.nextFilter, h.filter
@@ -526,23 +611,38 @@ func (q *Router) processEvent(e event.Event, system bool) {
 			evts = append(evts, taggedEvent{tag: f, event: e})
 		}
 		q.changeState(e, state, evts)
-	// A platform drag starts with a TransferOfferEvent and ends with a DataEvent or CancelEvent.
+	// A platform drag starts with a TransferOfferEvent and ends with a TransferDropEvent or CancelEvent.
 	case TransferOfferEvent:
 		var evts []taggedEvent
-		state.transferState, evts = q.pointer.queue.initiateExternal(q.handlers, state.transferState, e.Types)
+		state.transferState, evts = q.pointer.queue.initiateTransfer(q.handlers, state.transferState, e.Types)
 		q.changeState(e, state, evts)
-	case transfer.DataEvent:
-		if e.Method == transfer.Drop {
-			q.queueDrop(e)
-			break
+	case transfer.TargetEvent:
+		switch e.Method {
+		case transfer.Drop:
+			q.queueDrop(&TransferDropEvent{Position: e.Position, Open: e.Open}, unique(slices.Clone(e.Types)))
+		case transfer.Clipboard:
+			cstate, evts := q.cqueue.Push(state.clipboardState, e)
+			state.clipboardState = cstate
+			q.changeState(e, state, evts)
 		}
-		cstate, evts := q.cqueue.Push(state.clipboardState, e)
-		state.clipboardState = cstate
-		q.changeState(e, state, evts)
+	case TransferDropEvent:
+		q.queueDrop(&e, state.transferState.types)
+	case *TransferDropEvent:
+		q.queueDrop(e, state.transferState.types)
 	case *pendingDrop:
 		var evts []taggedEvent
-		state.transferState, evts = q.pointer.queue.dropExternal(state.transferState, e.DataEvent)
+		state.transferState, evts = q.pointer.queue.dropTransfer(state.transferState, e)
 		q.changeState(e, state, evts)
+	case TransferRequestEvent:
+		q.queueSourceRequest(&e)
+	case *TransferRequestEvent:
+		q.queueSourceRequest(e)
+	case *pendingSource:
+		if handler := q.handlers[e.Target]; handler == nil || !handler.filter.pointer.Matches(e) {
+			e.discard()
+			return
+		}
+		q.changeState(e, state, []taggedEvent{{tag: e.Target, event: e}})
 	case transfer.CancelEvent:
 		var evts []taggedEvent
 		evts = state.transferState.cancel(evts)
@@ -641,8 +741,6 @@ func (q *Router) executeCommand(c Command) stateChange {
 		state.keyState = state.keyState.softKeyboard(req.Show)
 	case key.SnippetCmd:
 		state.keyState = q.key.queue.setSnippet(state.keyState, req)
-	case transfer.OfferCmd:
-		state.pointerState, evts = q.pointer.queue.offer(q.handlers, state.pointerState, req)
 	case clipboard.WriteCmd:
 		q.cqueue.ProcessWriteClipboard(req)
 	case clipboard.ReadCmd:
@@ -659,20 +757,6 @@ func (q *Router) executeCommand(c Command) stateChange {
 }
 
 func (q *Router) changeState(e event.Event, state inputState, evts []taggedEvent) {
-	// Wrap pointer.DataEvent.Open functions to detect them not being called.
-	for i := range evts {
-		e := &evts[i]
-		if de, ok := e.event.(transfer.DataEvent); ok && de.Method != transfer.Drop {
-			transferIdx := len(q.transfers)
-			data := de.Open()
-			q.transfers = append(q.transfers, data)
-			de.Open = func() io.ReadCloser {
-				q.transfers[transferIdx] = nil
-				return data
-			}
-			e.event = de
-		}
-	}
 	// Initialize the first change to contain the current state
 	// and events that are bound for the current frame.
 	if len(q.changes) == 0 {
@@ -818,18 +902,75 @@ func (q *Router) AcceptsTransferAt(mime string, position f32.Point) bool {
 	return q.pointer.queue.acceptsTransferAt(q.handlers, mime, position)
 }
 
+// BeginDrag hands a pressed mouse pointer to the platform if its press hit a
+// drag source. It returns the source tag and offered MIME types.
+func (q *Router) BeginDrag(id pointer.ID) (event.Tag, []string) {
+	if q.dnd.source != nil {
+		return nil, nil
+	}
+	state := q.lastState()
+	for i, p := range state.pointers {
+		if p.id != id || !p.pressed || p.last.Source != pointer.Mouse || p.last.Buttons != pointer.ButtonPrimary {
+			continue
+		}
+		var types []string
+		for _, tag := range p.handlers {
+			if h := q.handlers[tag]; h != nil && h.pointer.areaPlusOne != 0 && len(h.filter.pointer.sourceMimes) > 0 {
+				q.dnd.source = tag
+				types = unique(slices.Clone(h.filter.pointer.sourceMimes))
+				break
+			}
+		}
+		if q.dnd.source == nil {
+			return nil, nil
+		}
+		var evts []taggedEvent
+		for _, tag := range p.handlers {
+			evts = append(evts, taggedEvent{tag: tag, event: pointer.Event{Kind: pointer.Cancel, PointerID: id, Source: p.last.Source}})
+		}
+		evts = append(evts, taggedEvent{tag: q.dnd.source, event: transfer.InitiateSourceEvent{}})
+		state.pointers = slices.Delete(slices.Clone(state.pointers), i, i+1)
+		q.collapseState(len(q.changes) - 1)
+		q.changeState(nil, state, evts)
+		return q.dnd.source, types
+	}
+	return nil, nil
+}
+
+// EndDrag ends the gesture. It returns false if no drag is active.
+func (q *Router) EndDrag() bool {
+	if q.dnd.source == nil {
+		return false
+	}
+	current := &q.changes[0]
+	current.events = append(current.events, taggedEvent{tag: q.dnd.source, event: transfer.CancelEvent{}})
+	q.dnd.source = nil
+	return true
+}
+
 // CloseTransfers releases data that has not been claimed when a window closes.
 func (q *Router) CloseTransfers() {
-	for _, drop := range q.drops {
+	q.EndDrag()
+	for _, src := range q.dnd.sources {
+		src.discard()
+	}
+	q.dnd.sources = nil
+	for _, drop := range q.dnd.drops {
 		drop.discard()
 	}
-	q.drops = nil
-	for _, reader := range q.transfers {
-		if reader != nil {
-			reader.Close()
+	q.dnd.drops = nil
+}
+
+// TransferTargetTypes lists the formats accepted by the current frame's drop targets.
+func (q *Router) TransferTargetTypes() []string {
+	var types []string
+	for _, h := range q.handlers {
+		if h.pointer.areaPlusOne == 0 {
+			continue
 		}
+		types = append(types, h.filter.pointer.targetMimes...)
 	}
-	q.transfers = nil
+	return unique(types)
 }
 
 // TextInputState returns the input state from the most recent

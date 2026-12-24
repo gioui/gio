@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -22,6 +23,7 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
+	"gioui.org/io/transfer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/text"
@@ -76,8 +78,8 @@ type Window struct {
 		*material.Theme
 		*widget.Decorations
 	}
-	fileDropEnabled bool
-	nocontext       bool
+	dropTypes []string
+	nocontext bool
 	// semantic data, lazily evaluated if requested by a backend to speed up
 	// the cases where semantic data is not needed.
 	semantic struct {
@@ -253,9 +255,13 @@ func (w *Window) updateState() {
 	}
 	w.semantic.uptodate = false
 	q := &w.queue
-	if accept := q.AcceptsTransfer("text/uri-list"); accept != w.fileDropEnabled {
-		w.fileDropEnabled = accept
-		w.driver.SetFileDropEnabled(accept)
+	types := q.TransferTargetTypes()
+	if !slices.Equal(types, w.dropTypes) {
+		w.dropTypes = types
+		if len(types) == 0 {
+			q.Queue(transfer.CancelEvent{})
+		}
+		w.driver.SetDropTypes(types)
 	}
 	switch q.TextInputState() {
 	case input.TextInputOpen:
@@ -418,6 +424,16 @@ func (c *callbacks) SetDriver(d driver) {
 
 func (c *callbacks) ProcessFrame(frame *op.Ops, ack chan<- struct{}) {
 	c.w.processFrame(frame, ack)
+}
+
+func (c *callbacks) beginDrag(id pointer.ID) (event.Tag, []string) {
+	return c.w.queue.BeginDrag(id)
+}
+
+func (c *callbacks) DragEnded() {
+	if c.w.queue.EndDrag() && c.w.driver != nil {
+		c.Invalidate()
+	}
 }
 
 func (c *callbacks) ProcessEvent(e event.Event) bool {

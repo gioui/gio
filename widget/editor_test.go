@@ -204,12 +204,13 @@ func TestEditorPaste(test *testing.T) {
 	const mime = "application/text"
 	shaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
 	for _, scenario := range []struct {
-		name     string
-		readOnly bool
-		want     string
+		name       string
+		readOnly   bool
+		want       string
+		wantClosed bool
 	}{
-		{name: "paste", want: "hello"},
-		{name: "read-only before response", readOnly: true},
+		{name: "paste", want: "hello", wantClosed: true},
+		{name: "read-only before response", readOnly: true, wantClosed: false},
 	} {
 		test.Run(scenario.name, func(test *testing.T) {
 			var editor Editor
@@ -241,12 +242,17 @@ func TestEditorPaste(test *testing.T) {
 			}
 			editor.ReadOnly = scenario.readOnly
 			reader := &pasteReader{Reader: bytes.NewReader([]byte("hello"))}
-			router.Queue(transfer.DataEvent{
-				Type: mime,
-				Open: func() io.ReadCloser { return reader },
+			router.Queue(transfer.TargetEvent{
+				Types: []string{mime},
+				Open: func(requested string) io.ReadCloser {
+					if scenario.readOnly || requested != mime {
+						test.Fatalf("unexpected request for %q", requested)
+					}
+					return reader
+				},
 			})
 			frame()
-			if got := editor.Text(); got != scenario.want || !reader.closed {
+			if got := editor.Text(); got != scenario.want || reader.closed != scenario.wantClosed {
 				test.Fatalf("text = %q, closed = %v", got, reader.closed)
 			}
 			if router.AcceptsTransfer(mime) {

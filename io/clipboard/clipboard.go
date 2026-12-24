@@ -39,7 +39,7 @@ type WriteCmd struct {
 }
 
 // ReadCmd requests the text of the clipboard, delivered to
-// the handler through an [io/transfer.DataEvent].
+// the handler through an [io/transfer.TargetEvent].
 type ReadCmd struct {
 	Tag event.Tag
 }

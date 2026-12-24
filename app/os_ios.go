@@ -78,12 +78,10 @@ import "C"
 
 import (
 	"image"
-	"io"
 	"os"
 	"runtime"
 	"runtime/cgo"
 	"runtime/debug"
-	"strings"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -93,7 +91,6 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
-	"gioui.org/io/transfer"
 	"gioui.org/op"
 	"gioui.org/unit"
 )
@@ -298,13 +295,10 @@ func (w *window) ReadClipboard() {
 	cstr := C.readClipboard()
 	defer C.CFRelease(cstr)
 	content := nsstringToString(cstr)
-	w.ProcessEvent(transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(content))
-		},
-	})
+	w.ProcessEvent(clipboardEvent(content))
 }
+
+func (w *window) SetDropTypes([]string) {}
 
 func (w *window) WriteClipboard(c clipboardContent) {
 	u16 := utf16.Encode([]rune(string(c.data)))
@@ -367,8 +361,6 @@ func (w *window) lookupTouch(last bool, touch C.CFTypeRef) pointer.ID {
 func (w *window) contextView() C.CFTypeRef {
 	return w.view
 }
-
-func (w *window) SetFileDropEnabled(enabled bool) {}
 
 func (w *window) ShowTextInput(show bool) {
 	if show {

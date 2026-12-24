@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"io"
 	"strings"
 	"syscall/js"
 	"time"
@@ -21,7 +20,6 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
-	"gioui.org/io/transfer"
 	"gioui.org/unit"
 )
 
@@ -103,12 +101,7 @@ func newWindow(win *callbacks, options []Option) {
 	})
 	w.clipboardCallback = w.funcOf(func(this js.Value, args []js.Value) interface{} {
 		content := args[0].String()
-		w.processEvent(transfer.DataEvent{
-			Type: "application/text",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(strings.NewReader(content))
-			},
-		})
+		w.processEvent(clipboardEvent(content))
 		return nil
 	})
 	w.addEventListeners()
@@ -868,6 +861,8 @@ func (w *window) ReadClipboard() {
 	}
 }
 
+func (w *window) SetDropTypes([]string) {}
+
 func (w *window) WriteClipboard(c clipboardContent) {
 	if w.clipboard.IsUndefined() {
 		return
@@ -941,8 +936,6 @@ func (w *window) SetCursor(cursor pointer.Cursor) {
 	style := w.cnv.Get("style")
 	style.Set("cursor", webCursor[cursor])
 }
-
-func (w *window) SetFileDropEnabled(enabled bool) {}
 
 func (w *window) ShowTextInput(show bool) {
 	// Run in a goroutine to avoid a deadlock if the

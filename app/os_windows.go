@@ -5,7 +5,6 @@ package app
 import (
 	"errors"
 	"fmt"
-	"gioui.org/io/transfer"
 	syscall "golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"image"
@@ -426,7 +425,10 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 		}
 		if paths := dragQueryFiles(hDrop); len(paths) > 0 {
 			w.ProcessEvent(input.TransferOfferEvent{Types: []string{fileDropType}})
-			w.ProcessEvent(fileDropEvent(f32.Pt(float32(point.X), float32(point.Y)), paths))
+			w.ProcessEvent(input.TransferDropEvent{
+				Position: f32.Pt(float32(point.X), float32(point.Y)),
+				Open:     func(string) io.ReadCloser { return fileDropReader(paths) },
+			})
 		}
 		return 0
 	case windows.WM_PAINT:
@@ -943,17 +945,8 @@ func (w *window) flushClipboard() {
 	w.clipboard.write = nil
 	if w.clipboard.read {
 		w.clipboard.read = false
-		w.processDataEvent(content)
+		w.ProcessEvent(clipboardEvent(content))
 	}
-}
-
-func (w *window) processDataEvent(content string) {
-	w.ProcessEvent(transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(content))
-		},
-	})
 }
 
 func (w *window) Configure(options []Option) {
@@ -1166,8 +1159,14 @@ func loadCursor(cursor pointer.Cursor) (syscall.Handle, error) {
 	}
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {
-	windows.DragAcceptFiles(w.hwnd, enabled)
+func (w *window) SetDropTypes(types []string) {
+	for _, mime := range types {
+		if mime == fileDropType {
+			windows.DragAcceptFiles(w.hwnd, true)
+			return
+		}
+	}
+	windows.DragAcceptFiles(w.hwnd, false)
 }
 
 func (w *window) ShowTextInput(show bool) {

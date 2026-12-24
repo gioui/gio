@@ -19,16 +19,18 @@ func TestClipboardDuplicateEvent(t *testing.T) {
 	r.Source().Execute(clipboard.ReadCmd{Tag: &handlers[0]})
 	r.Source().Execute(clipboard.ReadCmd{Tag: &handlers[1]})
 
-	event := transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
+	event := transfer.TargetEvent{
+		Types: []string{"application/text"},
+		Open: func(string) io.ReadCloser {
 			return io.NopCloser(strings.NewReader("Test"))
 		},
 	}
 	r.Queue(event)
 	for i := range handlers {
 		f := transfer.TargetFilter{Target: &handlers[i], Type: "application/text"}
-		assertEventTypeSequence(t, events(r, -1, f), transfer.DataEvent{})
+		received := events(r, -1, f)
+		assertEventTypeSequence(t, received, transfer.TargetEvent{})
+		assertData(t, received[0], "Test")
 	}
 	assertClipboardReadCmd(t, r, 0)
 
@@ -61,14 +63,14 @@ func TestQueueProcessReadClipboard(t *testing.T) {
 	}
 
 	// Send the clipboard event
-	event := transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
+	event := transfer.TargetEvent{
+		Types: []string{"application/text"},
+		Open: func(string) io.ReadCloser {
 			return io.NopCloser(strings.NewReader("Text 2"))
 		},
 	}
 	r.Queue(event)
-	assertEventTypeSequence(t, events(r, -1, transfer.TargetFilter{Target: &handler[0], Type: "application/text"}), transfer.DataEvent{})
+	assertEventTypeSequence(t, events(r, -1, transfer.TargetFilter{Target: &handler[0], Type: "application/text"}), transfer.TargetEvent{})
 	assertClipboardReadCmd(t, r, 0)
 }
 
