@@ -521,6 +521,10 @@ func (c *callbacks) ActionAt(p f32.Point) (system.Action, bool) {
 	return c.w.queue.ActionAt(p)
 }
 
+func (c *callbacks) AcceptsTransferAt(mime string, p f32.Point) bool {
+	return c.w.queue.AcceptsTransferAt(mime, p)
+}
+
 func (w *Window) destroyGPU() {
 	if w.gpu != nil {
 		w.ctx.Lock()
@@ -662,6 +666,7 @@ func (w *Window) processEvent(e event.Event) bool {
 		e2.Size = e2.Size.Sub(offset)
 		w.coalesced.frame = &e2
 	case DestroyEvent:
+		w.queue.CloseTransfers()
 		if w.gpuErr != nil {
 			e2.Err = w.gpuErr
 		}

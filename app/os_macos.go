@@ -17,6 +17,7 @@ import (
 
 	"gioui.org/internal/f32"
 	"gioui.org/io/event"
+	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
@@ -780,6 +781,7 @@ func gio_onFileDrop(h C.uintptr_t, paths C.CFTypeRef, count C.NSUInteger, x, y C
 	}
 	if len(files) > 0 {
 		pos := f32.Point{X: float32(x) * w.scale, Y: float32(y) * w.scale}
+		w.ProcessEvent(input.TransferOfferEvent{Types: []string{fileDropType}})
 		w.ProcessEvent(fileDropEvent(pos, files))
 	}
 }
