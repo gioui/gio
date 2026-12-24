@@ -24,6 +24,7 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
+	"gioui.org/io/transfer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/text"
@@ -186,6 +187,72 @@ func TestEditorReadOnly(t *testing.T) {
 	cStart3, cEnd3 := e.Selection()
 	if cStart3 == cStart2 || cEnd3 == cEnd2 {
 		t.Errorf("expected mouse interaction to change selection.")
+	}
+}
+
+type pasteReader struct {
+	*bytes.Reader
+	closed bool
+}
+
+func (reader *pasteReader) Close() error {
+	reader.closed = true
+	return nil
+}
+
+func TestEditorPaste(test *testing.T) {
+	const mime = "application/text"
+	shaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	for _, scenario := range []struct {
+		name     string
+		readOnly bool
+		want     string
+	}{
+		{name: "paste", want: "hello"},
+		{name: "read-only before response", readOnly: true},
+	} {
+		test.Run(scenario.name, func(test *testing.T) {
+			var editor Editor
+			var router input.Router
+			context := layout.Context{
+				Source:      router.Source(),
+				Ops:         new(op.Ops),
+				Constraints: layout.Exact(image.Pt(100, 50)),
+			}
+			frame := func() {
+				context.Ops.Reset()
+				editor.Layout(
+					context,
+					shaper,
+					font.Font{},
+					unit.Sp(12),
+					op.CallOp{},
+					op.CallOp{},
+				)
+				router.Frame(context.Ops)
+			}
+			frame()
+			context.Execute(key.FocusCmd{Tag: &editor})
+			frame()
+			router.Queue(key.Event{Name: "V", State: key.Press, Modifiers: key.ModShortcut})
+			frame()
+			if !router.ClipboardRequested() {
+				test.Fatal("paste did not request the clipboard")
+			}
+			editor.ReadOnly = scenario.readOnly
+			reader := &pasteReader{Reader: bytes.NewReader([]byte("hello"))}
+			router.Queue(transfer.DataEvent{
+				Type: mime,
+				Open: func() io.ReadCloser { return reader },
+			})
+			frame()
+			if got := editor.Text(); got != scenario.want || !reader.closed {
+				test.Fatalf("text = %q, closed = %v", got, reader.closed)
+			}
+			if router.AcceptsTransfer(mime) {
+				test.Fatal("clipboard filter registered the editor as a drop target")
+			}
+		})
 	}
 }
 
