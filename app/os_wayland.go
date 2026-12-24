@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"gioui.org/f32"
 	"gioui.org/internal/fling"
 	"gioui.org/io/event"
+	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
@@ -95,6 +97,7 @@ type wlDisplay struct {
 
 	// Notification pipe fds.
 	notify struct {
+		mu          sync.Mutex
 		read, write int
 	}
 
@@ -120,13 +123,17 @@ type wlSeat struct {
 	serial C.uint32_t
 	// The most recent pointer enter serial.
 	pointerSerial C.uint32_t
+	// The serial and window for the primary-button drag gesture.
+	dragSerial C.uint32_t
+	dragWindow *window
 
 	pointerFocus  *window
 	keyboardFocus *window
 	touchFoci     map[C.int32_t]*window
 
-	// Clipboard support.
+	// Clipboard and drag-and-drop support.
 	dataDev *C.struct_wl_data_device
+	drag    wlDrag
 	// offers is a map from active wl_data_offers to
 	// the list of mime types they support.
 	offers map[*C.struct_wl_data_offer][]string
@@ -134,11 +141,109 @@ type wlSeat struct {
 	clipboard *C.struct_wl_data_offer
 	// mimeType is the chosen mime type of clipboard.
 	mimeType string
-	// source represents the clipboard content of the most recent
-	// clipboard write, if any.
-	source *C.struct_wl_data_source
-	// content is the content belonging to source.
-	content clipboardContent
+
+	clipboardSource *wlDataSource
+	dragSource      *wlDataSource
+	sources         map[*wlDataSource]struct{}
+}
+
+type wlDataSource struct {
+	source  *C.struct_wl_data_source
+	seat    *wlSeat
+	send    func(mime string, file *os.File)
+	gesture *callbacks
+}
+
+func (s *wlSeat) newDataSource(mimes []string, send func(mime string, file *os.File)) *wlDataSource {
+	source := C.wl_data_device_manager_create_data_source(s.disp.dataDeviceManager)
+	if source == nil {
+		return nil
+	}
+	provider := &wlDataSource{
+		source: source,
+		seat:   s,
+		send:   send,
+	}
+	s.sources[provider] = struct{}{}
+	callbackStore(unsafe.Pointer(source), provider)
+	C.wl_data_source_add_listener(source, &C.gio_data_source_listener, unsafe.Pointer(source))
+	for _, mime := range mimes {
+		cmime := C.CString(mime)
+		C.wl_data_source_offer(source, cmime)
+		C.free(unsafe.Pointer(cmime))
+	}
+	return provider
+}
+
+func (s *wlDataSource) endGesture() {
+	if s.seat.dragSource != s {
+		return
+	}
+	s.seat.dragSource = nil
+	s.gesture.DragEnded()
+	s.gesture = nil
+}
+
+func (s *wlDataSource) destroy() {
+	s.endGesture()
+	if s.seat.clipboardSource == s {
+		s.seat.clipboardSource = nil
+	}
+	delete(s.seat.sources, s)
+	callbackDelete(unsafe.Pointer(s.source))
+	C.wl_data_source_destroy(s.source)
+}
+
+// wlDrag tracks a drag-and-drop offer over a window.
+type wlDrag struct {
+	window   *window
+	offer    *C.struct_wl_data_offer
+	serial   C.uint32_t
+	action   C.uint32_t
+	position f32.Point
+	target   dropTarget
+}
+
+type wlDrop struct {
+	reader *os.File
+	done   chan<- bool
+	disp   *wlDisplay
+	eof    bool
+}
+
+func (drop *wlDrop) Read(buf []byte) (int, error) {
+	count, err := drop.reader.Read(buf)
+	if err == io.EOF {
+		drop.eof = true
+	}
+	return count, err
+}
+
+func (drop *wlDrop) Close() error {
+	err := drop.reader.Close()
+	if errors.Is(err, os.ErrClosed) {
+		return nil
+	}
+	drop.done <- drop.eof && err == nil
+	drop.disp.wakeup()
+	return err
+}
+
+func (win *window) finishDrops(closing bool) {
+	for offer, done := range win.drops {
+		select {
+		case complete := <-done:
+			if complete {
+				C.wl_data_offer_finish(offer)
+			}
+		default:
+			if !closing {
+				continue
+			}
+		}
+		C.wl_data_offer_destroy(offer)
+		delete(win.drops, offer)
+	}
 }
 
 type repeatState struct {
@@ -217,9 +322,11 @@ type window struct {
 	wsize        image.Point // window config size before going fullscreen or maximized
 	inCompositor bool        // window is moving or being resized
 
-	clipReads chan transfer.DataEvent
+	clipReads chan transfer.TargetEvent
 
-	wakeups chan struct{}
+	dropTypes []string
+	drops     map[*C.struct_wl_data_offer]<-chan bool
+	wakeups   chan struct{}
 
 	closing    bool
 	closeEvent *ClosingEvent
@@ -293,28 +400,37 @@ func (d *wlDisplay) writeClipboard(content clipboardContent) error {
 		return nil
 	}
 	// Clear old offer.
-	if s.source != nil {
-		C.wl_data_source_destroy(s.source)
-		s.source = nil
-		s.content = clipboardContent{}
+	if s.clipboardSource != nil {
+		s.clipboardSource.destroy()
 	}
-	if d.dataDeviceManager == nil || s.dataDev == nil {
+	if s.dataDev == nil {
 		return nil
 	}
-	s.content = content
-	s.source = C.wl_data_device_manager_create_data_source(d.dataDeviceManager)
-	C.wl_data_source_add_listener(s.source, &C.gio_data_source_listener, unsafe.Pointer(s.seat))
+	var mimes []string
 	// The hint is offered before the content, like the markers on the
 	// other platforms.
 	if content.sensitive {
-		hint := C.CString(passwordManagerHintType)
-		C.wl_data_source_offer(s.source, hint)
-		C.free(unsafe.Pointer(hint))
+		mimes = append(mimes, passwordManagerHintType)
 	}
-	for _, mime := range clipboardMimeTypes {
-		C.wl_data_source_offer(s.source, C.CString(mime))
+	mimes = append(mimes, clipboardMimeTypes...)
+	src := s.newDataSource(mimes, func(mime string, file *os.File) {
+		data := content.data
+		if mime == passwordManagerHintType {
+			data = nil
+			if content.sensitive {
+				data = []byte(passwordManagerHintValue)
+			}
+		}
+		go func() {
+			defer file.Close()
+			file.Write(data)
+		}()
+	})
+	if src == nil {
+		return nil
 	}
-	C.wl_data_device_set_selection(s.dataDev, s.source, s.serial)
+	s.clipboardSource = src
+	C.wl_data_device_set_selection(s.dataDev, src.source, s.serial)
 	return nil
 }
 
@@ -326,16 +442,20 @@ func (d *wlDisplay) readClipboard() (io.ReadCloser, error) {
 	if s.clipboard == nil {
 		return nil, nil
 	}
+	return receiveOffer(s.clipboard, s.mimeType)
+}
+
+// receiveOffer returns a reader for the data of offer in the mime format.
+func receiveOffer(offer *C.struct_wl_data_offer, mime string) (*os.File, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	// wl_data_offer_receive performs and implicit dup(2) of the write end
-	// of the pipe. Close our version.
+	// wl_data_offer_receive duplicates the write end of the pipe.
 	defer w.Close()
-	cmimeType := C.CString(s.mimeType)
-	defer C.free(unsafe.Pointer(cmimeType))
-	C.wl_data_offer_receive(s.clipboard, cmimeType, C.int(w.Fd()))
+	cmime := C.CString(mime)
+	defer C.free(unsafe.Pointer(cmime))
+	C.wl_data_offer_receive(offer, cmime, C.int(w.Fd()))
 	return r, nil
 }
 
@@ -366,7 +486,8 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 		ppdp:      ppdp,
 		ppsp:      ppdp,
 		wakeups:   make(chan struct{}, 1),
-		clipReads: make(chan transfer.DataEvent, 1),
+		clipReads: make(chan transfer.TargetEvent, 1),
+		drops:     make(map[*C.struct_wl_data_offer]<-chan bool),
 	}
 	// Default to server-side decorations.
 	if w.decor != nil {
@@ -483,24 +604,21 @@ func gio_onSeatCapabilities(data unsafe.Pointer, seat *C.struct_wl_seat, caps C.
 	s.updateCaps(caps)
 }
 
-// flushOffers remove all wl_data_offers that isn't the clipboard
-// content.
+// flushOffers removes all wl_data_offers except the clipboard
+// and the current drag.
 func (s *wlSeat) flushOffers() {
 	for o := range s.offers {
-		if o == s.clipboard {
+		if o == s.clipboard || o == s.drag.offer {
 			continue
 		}
-		// We're only interested in clipboard offers.
 		delete(s.offers, o)
-		callbackDelete(unsafe.Pointer(o))
 		C.wl_data_offer_destroy(o)
 	}
 }
 
 func (s *wlSeat) destroy() {
-	if s.source != nil {
-		C.wl_data_source_destroy(s.source)
-		s.source = nil
+	for source := range s.sources {
+		source.destroy()
 	}
 	if s.im != nil {
 		C.zwp_text_input_v3_destroy(s.im)
@@ -517,9 +635,14 @@ func (s *wlSeat) destroy() {
 	if s.keyboard != nil {
 		C.wl_keyboard_release(s.keyboard)
 	}
+	if w := s.drag.window; w != nil {
+		s.drag.target.cancel(w.ProcessEvent)
+	}
+	s.drag = wlDrag{}
 	s.clipboard = nil
 	s.flushOffers()
 	if s.dataDev != nil {
+		callbackDelete(unsafe.Pointer(s.dataDev))
 		C.wl_data_device_release(s.dataDev)
 	}
 	if s.seat != nil {
@@ -719,6 +842,7 @@ func gio_onRegistryGlobal(data unsafe.Pointer, reg *C.struct_wl_registry, name C
 			name:      name,
 			seat:      s,
 			offers:    make(map[*C.struct_wl_data_offer][]string),
+			sources:   make(map[*wlDataSource]struct{}),
 			touchFoci: make(map[C.int32_t]*window),
 		}
 		callbackStore(unsafe.Pointer(s), d.seat)
@@ -746,6 +870,9 @@ func gio_onRegistryGlobal(data unsafe.Pointer, reg *C.struct_wl_registry, name C
 func gio_onDataOfferOffer(data unsafe.Pointer, offer *C.struct_wl_data_offer, mime *C.char) {
 	s := callbackLoad(data).(*wlSeat)
 	s.offers[offer] = append(s.offers[offer], C.GoString(mime))
+	if s.drag.offer == offer {
+		s.updateDrag()
+	}
 }
 
 //export gio_onDataOfferSourceActions
@@ -754,13 +881,16 @@ func gio_onDataOfferSourceActions(data unsafe.Pointer, offer *C.struct_wl_data_o
 
 //export gio_onDataOfferAction
 func gio_onDataOfferAction(data unsafe.Pointer, offer *C.struct_wl_data_offer, act C.uint32_t) {
+	s := callbackLoad(data).(*wlSeat)
+	if offer == s.drag.offer {
+		s.drag.action = act
+	}
 }
 
 //export gio_onDataDeviceOffer
 func gio_onDataDeviceOffer(data unsafe.Pointer, dataDev *C.struct_wl_data_device, id *C.struct_wl_data_offer) {
 	s := callbackLoad(data).(*wlSeat)
-	callbackStore(unsafe.Pointer(id), s)
-	C.wl_data_offer_add_listener(id, &C.gio_data_offer_listener, unsafe.Pointer(id))
+	C.wl_data_offer_add_listener(id, &C.gio_data_offer_listener, data)
 	s.offers[id] = nil
 }
 
@@ -768,19 +898,85 @@ func gio_onDataDeviceOffer(data unsafe.Pointer, dataDev *C.struct_wl_data_device
 func gio_onDataDeviceEnter(data unsafe.Pointer, dataDev *C.struct_wl_data_device, serial C.uint32_t, surf *C.struct_wl_surface, x, y C.wl_fixed_t, id *C.struct_wl_data_offer) {
 	s := callbackLoad(data).(*wlSeat)
 	s.serial = serial
+	w := callbackLoad(unsafe.Pointer(surf)).(*window)
+	s.drag = wlDrag{
+		window:   w,
+		offer:    id,
+		serial:   serial,
+		position: f32.Pt(fromFixed(x), fromFixed(y)).Mul(float32(w.scale)),
+	}
 	s.flushOffers()
+	if id != nil {
+		C.wl_data_offer_set_actions(id, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+	}
+	s.updateDrag()
 }
 
 //export gio_onDataDeviceLeave
 func gio_onDataDeviceLeave(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	if w := s.drag.window; w != nil {
+		s.drag.target.cancel(w.ProcessEvent)
+	}
+	s.drag = wlDrag{}
+	s.flushOffers()
 }
 
 //export gio_onDataDeviceMotion
 func gio_onDataDeviceMotion(data unsafe.Pointer, dataDev *C.struct_wl_data_device, t C.uint32_t, x, y C.wl_fixed_t) {
+	s := callbackLoad(data).(*wlSeat)
+	if w := s.drag.window; w != nil {
+		s.drag.position = f32.Pt(fromFixed(x), fromFixed(y)).Mul(float32(w.scale))
+		s.updateDrag()
+	}
 }
 
 //export gio_onDataDeviceDrop
 func gio_onDataDeviceDrop(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	s := callbackLoad(data).(*wlSeat)
+	w, id := s.drag.window, s.drag.offer
+	if w == nil || id == nil || s.drag.target == nil ||
+		s.drag.action != C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY {
+		gio_onDataDeviceLeave(data, dataDev)
+		return
+	}
+	pos := s.drag.position
+	delete(s.offers, id)
+	s.drag = wlDrag{}
+	w.ProcessEvent(input.TransferDropEvent{
+		Position: pos,
+		Open: func(mime string) io.ReadCloser {
+			pipe, err := receiveOffer(id, mime)
+			if err != nil {
+				C.wl_data_offer_destroy(id)
+				return nil
+			}
+			done := make(chan bool, 1)
+			w.drops[id] = done
+			return &wlDrop{reader: pipe, done: done, disp: w.disp}
+		},
+		Discard: func() { C.wl_data_offer_destroy(id) },
+	})
+}
+
+// updateDrag reports the drag to its window and selects an accepted MIME type.
+func (s *wlSeat) updateDrag() {
+	w, id := s.drag.window, s.drag.offer
+	if w == nil || id == nil {
+		return
+	}
+	var types []string
+	for _, mime := range s.offers[id] {
+		if mime != "" && slices.Contains(w.dropTypes, mime) && !slices.Contains(types, mime) {
+			types = append(types, mime)
+		}
+	}
+	var mime *C.char
+	if index := s.drag.target.update(w.w, types, s.drag.position, w.ProcessEvent); index >= 0 {
+		mime = C.CString(types[index])
+		defer C.free(unsafe.Pointer(mime))
+	}
+	C.wl_data_offer_accept(id, s.drag.serial, mime)
 }
 
 //export gio_onDataDeviceSelection
@@ -901,6 +1097,10 @@ func gio_onPointerLeave(data unsafe.Pointer, p *C.struct_wl_pointer, serial C.ui
 	w := callbackLoad(unsafe.Pointer(surf)).(*window)
 	s := callbackLoad(data).(*wlSeat)
 	s.serial = serial
+	if s.dragWindow == w {
+		s.dragSerial = 0
+		s.dragWindow = nil
+	}
 	s.pointerFocus = nil
 	if w.inCompositor {
 		w.inCompositor = false
@@ -957,12 +1157,21 @@ func gio_onPointerButton(data unsafe.Pointer, p *C.struct_wl_pointer, serial, t,
 				return
 			}
 		}
+		s.dragSerial = serial
+		s.dragWindow = w
 	}
 	var kind pointer.Kind
 	switch state {
 	case 0:
+		if btn == pointer.ButtonPrimary && w.pointerBtns&btn == 0 && !w.inCompositor {
+			return
+		}
 		w.pointerBtns &^= btn
 		kind = pointer.Release
+		if btn == pointer.ButtonPrimary {
+			s.dragSerial = 0
+			s.dragWindow = nil
+		}
 		// Move or resize gestures no longer applies.
 		w.inCompositor = false
 	case 1:
@@ -1074,12 +1283,7 @@ func (w *window) ReadClipboard() {
 	go func() {
 		defer r.Close()
 		data, _ := io.ReadAll(r)
-		e := transfer.DataEvent{
-			Type: "application/text",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(bytes.NewReader(data))
-			},
-		}
+		e := clipboardEvent(string(data))
 		select {
 		case w.clipReads <- e:
 			w.disp.wakeup()
@@ -1431,6 +1635,7 @@ func (w *window) dispatch() {
 		w.w.Invalidate()
 		return
 	}
+	w.finishDrops(false)
 	if err := w.disp.dispatch(); err != nil || w.closing {
 		w.close(err)
 		return
@@ -1496,6 +1701,48 @@ func (w *window) Run(f func()) {
 
 func (w *window) Frame(frame *op.Ops) {
 	w.w.ProcessFrame(frame, nil)
+	if s := w.disp.seat; s != nil && s.drag.window == w {
+		// The frame may have moved the targets under the drag.
+		s.updateDrag()
+	}
+}
+
+func (w *window) SetDropTypes(types []string) {
+	w.dropTypes = types
+	if s := w.disp.seat; s != nil && s.drag.window == w {
+		s.updateDrag()
+	}
+}
+
+func (w *window) startDrag() bool {
+	s := w.disp.seat
+	if s.dataDev == nil || s.dragWindow != w || w.pointerBtns&pointer.ButtonPrimary == 0 {
+		return false
+	}
+	tag, types := w.w.beginDrag(0)
+	if len(types) == 0 {
+		return false
+	}
+	drag := s.newDataSource(types, func(mime string, file *os.File) {
+		w.ProcessEvent(input.TransferRequestEvent{
+			Target:  tag,
+			Type:    mime,
+			Open:    func() io.WriteCloser { return file },
+			Discard: func() { file.Close() },
+		})
+	})
+	if drag == nil {
+		w.w.DragEnded()
+		return false
+	}
+	drag.gesture = w.w
+	C.wl_data_source_set_actions(drag.source, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+	C.wl_data_device_start_drag(s.dataDev, drag.source, w.surf, nil, s.dragSerial)
+	s.dragSource = drag
+	w.pointerBtns &^= pointer.ButtonPrimary
+	s.dragSerial = 0
+	s.dragWindow = nil
+	return true
 }
 
 // bindDataDevice initializes the dataDev field if and only if both
@@ -1576,6 +1823,11 @@ func (w *window) SetAnimating(anim bool) {
 
 // Wakeup wakes up the event loop through the notification pipe.
 func (d *wlDisplay) wakeup() {
+	d.notify.mu.Lock()
+	defer d.notify.mu.Unlock()
+	if d.notify.write == 0 {
+		return
+	}
 	oneByte := make([]byte, 1)
 	if _, err := syscall.Write(d.notify.write, oneByte); err != nil && err != syscall.EAGAIN {
 		panic(fmt.Errorf("failed to write to pipe: %v", err))
@@ -1583,6 +1835,16 @@ func (d *wlDisplay) wakeup() {
 }
 
 func (w *window) destroy() {
+	w.finishDrops(true)
+	if s := w.disp.seat; s != nil {
+		if s.dragWindow == w {
+			s.dragSerial = 0
+			s.dragWindow = nil
+		}
+		if s.drag.window == w {
+			s.drag.target.cancel(w.ProcessEvent)
+		}
+	}
 	if s := w.disp.seat; s != nil && s.imFocus == w {
 		s.imState.clearPreedit(w.w)
 		s.imFocus = nil
@@ -1810,39 +2072,25 @@ func gio_onDataSourceTarget(data unsafe.Pointer, source *C.struct_wl_data_source
 
 //export gio_onDataSourceSend
 func gio_onDataSourceSend(data unsafe.Pointer, source *C.struct_wl_data_source, mime *C.char, fd C.int32_t) {
-	s := callbackLoad(data).(*wlSeat)
-	content := s.content.data
-	if C.GoString(mime) == passwordManagerHintType {
-		// The hint is all a clipboard manager asking for it gets, never the
-		// content.
-		content = nil
-		if s.content.sensitive {
-			content = []byte(passwordManagerHintValue)
-		}
-	}
-	f := os.NewFile(uintptr(fd), "clipboard")
-	go func() {
-		defer f.Close()
-		f.Write(content)
-	}()
+	src := callbackLoad(data).(*wlDataSource)
+	syscall.SetNonblock(int(fd), true)
+	file := os.NewFile(uintptr(fd), "transfer")
+	src.send(C.GoString(mime), file)
 }
 
 //export gio_onDataSourceCancelled
 func gio_onDataSourceCancelled(data unsafe.Pointer, source *C.struct_wl_data_source) {
-	s := callbackLoad(data).(*wlSeat)
-	if s.source == source {
-		s.content = clipboardContent{}
-		s.source = nil
-	}
-	C.wl_data_source_destroy(source)
+	callbackLoad(data).(*wlDataSource).destroy()
 }
 
 //export gio_onDataSourceDNDDropPerformed
 func gio_onDataSourceDNDDropPerformed(data unsafe.Pointer, source *C.struct_wl_data_source) {
+	callbackLoad(data).(*wlDataSource).endGesture()
 }
 
 //export gio_onDataSourceDNDFinished
 func gio_onDataSourceDNDFinished(data unsafe.Pointer, source *C.struct_wl_data_source) {
+	callbackLoad(data).(*wlDataSource).destroy()
 }
 
 //export gio_onDataSourceAction
@@ -1893,6 +2141,9 @@ func (w *window) onPointerMotion(x, y C.wl_fixed_t, t C.uint32_t) {
 	w.lastPos = f32.Point{
 		X: fromFixed(x) * float32(w.scale),
 		Y: fromFixed(y) * float32(w.scale),
+	}
+	if w.disp.seat.dragSource != nil || w.startDrag() {
+		return
 	}
 	w.ProcessEvent(pointer.Event{
 		Kind:      pointer.Move,
@@ -2025,8 +2276,6 @@ func (w *window) surface() (*C.struct_wl_surface, int, int) {
 	sz, _ := w.getConfig()
 	return w.surf, sz.X, sz.Y
 }
-
-func (w *window) SetFileDropEnabled(enabled bool) {}
 
 func (w *window) ShowTextInput(show bool) {
 	w.textInput = show
@@ -2190,14 +2439,20 @@ func newWLDisplay() (*wlDisplay, error) {
 }
 
 func (d *wlDisplay) destroy() {
+	if d.seat != nil {
+		d.seat.destroy()
+		d.seat = nil
+	}
 	if d.readClipClose != nil {
 		close(d.readClipClose)
 		d.readClipClose = nil
 	}
+	d.notify.mu.Lock()
 	if d.notify.write != 0 {
 		syscall.Close(d.notify.write)
 		d.notify.write = 0
 	}
+	d.notify.mu.Unlock()
 	if d.notify.read != 0 {
 		syscall.Close(d.notify.read)
 		d.notify.read = 0
@@ -2206,10 +2461,6 @@ func (d *wlDisplay) destroy() {
 	if d.xkb != nil {
 		d.xkb.Destroy()
 		d.xkb = nil
-	}
-	if d.seat != nil {
-		d.seat.destroy()
-		d.seat = nil
 	}
 	if d.imm != nil {
 		C.zwp_text_input_manager_v3_destroy(d.imm)

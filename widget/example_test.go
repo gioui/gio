@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"image"
 	"io"
-	"strings"
+	"sync"
 
 	"gioui.org/f32"
 	"gioui.org/io/event"
@@ -80,11 +80,12 @@ func ExampleDraggable_Layout() {
 		Constraints: layout.Exact(image.Pt(100, 100)),
 		Source:      r.Source(),
 	}
-	// mime is the type used to match drag and drop operations.
-	// It could be left empty in this example.
-	const mime = "MyMime"
-	drag := &widget.Draggable{Type: mime}
+	const mime = "text/plain"
+	drag := &widget.Draggable{
+		Type: mime,
+	}
 	var drop int
+	var transfers sync.WaitGroup
 	// widget lays out the drag and drop handlers and processes
 	// the transfer events.
 	widget := func() {
@@ -94,10 +95,18 @@ func ExampleDraggable_Layout() {
 			return layout.Dimensions{Size: sz}
 		}
 		drag.Layout(gtx, w, w)
-		// drag must respond with an Offer event when requested.
-		// Use the drag method for this.
-		if m, ok := drag.Update(gtx); ok {
-			drag.Offer(gtx, m, io.NopCloser(strings.NewReader("hello world")))
+		for {
+			req, ok := drag.Update(gtx)
+			if !ok {
+				break
+			}
+			writer := req.Open()
+			transfers.Add(1)
+			go func() {
+				defer transfers.Done()
+				defer writer.Close()
+				io.WriteString(writer, "hello world")
+			}()
 		}
 
 		// Setup the area for drops.
@@ -115,11 +124,19 @@ func ExampleDraggable_Layout() {
 				break
 			}
 			switch e := ev.(type) {
-			case transfer.DataEvent:
-				data := e.Open()
-				defer data.Close()
-				content, _ := io.ReadAll(data)
-				fmt.Println(string(content))
+			case transfer.TargetEvent:
+				data := e.Open(mime)
+				if data == nil {
+					continue
+				}
+				transfers.Add(1)
+				go func() {
+					defer transfers.Done()
+					defer data.Close()
+					if content, err := io.ReadAll(data); err == nil {
+						fmt.Println(string(content))
+					}
+				}()
 			}
 		}
 	}
@@ -127,27 +144,46 @@ func ExampleDraggable_Layout() {
 	widget()
 	r.Frame(gtx.Ops)
 
-	// Send drag and drop gesture events.
+	// Start a platform drag from the draggable.
 	r.Queue(
 		pointer.Event{
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
 			Kind:     pointer.Press,
 			Position: f32.Pt(5, 5), // in the drag area
 		},
 		pointer.Event{
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
 			Kind:     pointer.Move,
-			Position: f32.Pt(5, 5), // in the drop area
-		},
-		pointer.Event{
-			Kind:     pointer.Release,
-			Position: f32.Pt(30, 30), // in the drop area
+			Position: f32.Pt(6, 5), // start dragging
 		},
 	)
 	// Let the widget process the events.
+	tag, types := r.BeginDrag(0)
+	if len(types) == 0 {
+		return
+	}
+	pipeR, pipeW := io.Pipe()
+	r.Queue(input.TransferRequestEvent{
+		Target:  tag,
+		Type:    mime,
+		Open:    func() io.WriteCloser { return pipeW },
+		Discard: func() { pipeW.Close() },
+	})
 	widget()
-	r.Frame(gtx.Ops)
 
-	// Process the transfer.DataEvent.
+	// The platform reports the drop, including a drop in the same window.
+	r.Queue(
+		input.TransferOfferEvent{Types: []string{mime}},
+		input.TransferDropEvent{
+			Position: f32.Pt(30, 30),
+			Open:     func(string) io.ReadCloser { return pipeR },
+			Discard:  func() { pipeR.Close() },
+		},
+	)
 	widget()
+	transfers.Wait()
 
 	// Output:
 	// hello world

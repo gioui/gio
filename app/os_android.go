@@ -123,7 +123,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -131,13 +130,10 @@ import (
 	"runtime/cgo"
 	"runtime/debug"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
 	"unsafe"
-
-	"gioui.org/io/transfer"
 
 	"gioui.org/internal/f32color"
 	"gioui.org/op"
@@ -1244,8 +1240,6 @@ func (w *window) EditorStateChanged(old, new editorState) {
 	})
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {}
-
 func (w *window) ShowTextInput(show bool) {
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		if show {
@@ -1405,6 +1399,8 @@ func newWindow(window *callbacks, options []Option) {
 	<-mainWindow.windows
 }
 
+func (w *window) SetDropTypes([]string) {}
+
 func (w *window) WriteClipboard(c clipboardContent) {
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		jstr := javaString(env, string(c.data))
@@ -1425,12 +1421,7 @@ func (w *window) ReadClipboard() {
 			return
 		}
 		content := goString(env, C.jstring(c))
-		w.processEvent(transfer.DataEvent{
-			Type: "application/text",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(strings.NewReader(content))
-			},
-		})
+		w.processEvent(clipboardEvent(content))
 	})
 }
 

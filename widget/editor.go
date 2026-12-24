@@ -89,7 +89,8 @@ type Editor struct {
 	scrollCaret bool
 	showCaret   bool
 
-	clicker gesture.Click
+	clicker  gesture.Click
+	pasteTag byte
 
 	// history contains undo history.
 	history []modification
@@ -373,7 +374,7 @@ func (e *Editor) processKey(gtx layout.Context) (EditorEvent, bool) {
 	}
 	filters := []event.Filter{
 		key.FocusFilter{Target: e},
-		transfer.TargetFilter{Target: e, Type: "application/text"},
+		transfer.TargetFilter{Target: &e.pasteTag, Type: "application/text"},
 		key.Filter{Focus: e, Name: key.NameEnter, Optional: key.ModShift},
 		key.Filter{Focus: e, Name: key.NameReturn, Optional: key.ModShift},
 
@@ -468,14 +469,23 @@ func (e *Editor) processKey(gtx layout.Context) (EditorEvent, bool) {
 				return submitEvent, true
 			}
 		// Complete a paste event, initiated by Shortcut-V in Editor.command().
-		case transfer.DataEvent:
+		case transfer.TargetEvent:
+			if e.ReadOnly || ke.Method != transfer.Clipboard {
+				break
+			}
+			reader := ke.Open("application/text")
+			if reader == nil {
+				break
+			}
+			content, err := io.ReadAll(reader)
+			reader.Close()
+			if err != nil {
+				break
+			}
 			e.scrollCaret = true
 			e.scroller.Stop()
-			content, err := io.ReadAll(ke.Open())
-			if err == nil {
-				if e.Insert(string(content)) != 0 {
-					return ChangeEvent{}, true
-				}
+			if e.Insert(string(content)) != 0 {
+				return ChangeEvent{}, true
 			}
 		case key.SelectionEvent:
 			e.scrollCaret = true
@@ -518,11 +528,9 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 	}
 	if k.Modifiers.Contain(key.ModShortcut) {
 		switch k.Name {
-		// Initiate a paste operation, by requesting the clipboard contents; other
-		// half is in Editor.processKey() under clipboard.Event.
 		case "V":
 			if !e.ReadOnly {
-				gtx.Execute(clipboard.ReadCmd{Tag: e})
+				gtx.Execute(clipboard.ReadCmd{Tag: &e.pasteTag})
 			}
 		// Copy or Cut selection -- ignored if nothing selected.
 		case "C", "X":
