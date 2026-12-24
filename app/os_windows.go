@@ -29,6 +29,7 @@ import (
 
 	"gioui.org/f32"
 	"gioui.org/io/event"
+	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
@@ -424,6 +425,7 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 			return 0
 		}
 		if paths := dragQueryFiles(hDrop); len(paths) > 0 {
+			w.ProcessEvent(input.TransferOfferEvent{Types: []string{fileDropType}})
 			w.ProcessEvent(fileDropEvent(f32.Pt(float32(point.X), float32(point.Y)), paths))
 		}
 		return 0

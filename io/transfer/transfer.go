@@ -27,6 +27,7 @@ package transfer
 import (
 	"io"
 
+	"gioui.org/f32"
 	"gioui.org/io/event"
 )
 
@@ -86,12 +87,29 @@ type CancelEvent struct{}
 
 func (CancelEvent) ImplementsEvent() {}
 
+// DataMethod specifies the method used to transfer data.
+type DataMethod int
+
+const (
+	// Clipboard indicates data from the clipboard.
+	Clipboard DataMethod = iota
+	// Drop indicates data from a drag-and-drop operation.
+	Drop
+)
+
 // DataEvent is sent to the target receiving the transfer.
 type DataEvent struct {
+	// Method specifies the transfer method.
+	Method DataMethod
+	// Position is the drop location in window coordinates.
+	// It is only meaningful when Method is Drop.
+	Position f32.Point
 	// Type is the MIME type of Data.
 	Type string
 	// Open returns the transfer data. It is only valid to call Open in the frame
 	// the DataEvent is received. The caller must close the return value after use.
+	// For file drops of type "text/uri-list", the reader returns file URIs
+	// separated by newlines, not the contents of the files.
 	Open func() io.ReadCloser
 }
 

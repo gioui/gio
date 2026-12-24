@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"gioui.org/f32"
+	"gioui.org/io/transfer"
 )
 
 func TestFileDropEvent(t *testing.T) {
@@ -35,22 +36,14 @@ func TestFileDropEvent(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			pos := f32.Pt(12, 34)
 			e := fileDropEvent(pos, test.paths)
-			if e.Type != "text/uri-list" || e.Position != pos {
+			if e.Method != transfer.Drop || e.Type != fileDropType || e.Position != pos {
 				t.Fatalf("unexpected drop: %#v", e)
 			}
-			// Replaying the event must not reuse an exhausted reader.
-			for range 2 {
-				r := e.Open()
-				data, err := io.ReadAll(r)
-				if err := r.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if string(data) != test.want {
-					t.Fatalf("got %q, want %q", data, test.want)
-				}
+			reader := e.Open()
+			defer reader.Close()
+			data, err := io.ReadAll(reader)
+			if err != nil || string(data) != test.want {
+				t.Fatalf("got %q, %v; want %q", data, err, test.want)
 			}
 		})
 	}

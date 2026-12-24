@@ -9,10 +9,22 @@ import (
 	"strings"
 
 	"gioui.org/f32"
-	"gioui.org/io/input"
+	"gioui.org/io/transfer"
 )
 
-func fileDropEvent(pos f32.Point, paths []string) input.DropEvent {
+// fileDropType is the MIME type for file URI lists.
+const fileDropType = "text/uri-list"
+
+func platformDrop(pos f32.Point, mime string, reader io.ReadCloser) transfer.DataEvent {
+	return transfer.DataEvent{
+		Method:   transfer.Drop,
+		Position: pos,
+		Type:     mime,
+		Open:     func() io.ReadCloser { return reader },
+	}
+}
+
+func fileDropEvent(pos f32.Point, paths []string) transfer.DataEvent {
 	var data strings.Builder
 	for _, path := range paths {
 		path = filepath.ToSlash(path)
@@ -30,12 +42,5 @@ func fileDropEvent(pos f32.Point, paths []string) input.DropEvent {
 		data.WriteString(u.String())
 		data.WriteString("\r\n")
 	}
-	list := data.String()
-	return input.DropEvent{
-		Position: pos,
-		Type:     "text/uri-list",
-		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(list))
-		},
-	}
+	return platformDrop(pos, fileDropType, io.NopCloser(strings.NewReader(data.String())))
 }

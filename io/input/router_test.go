@@ -5,10 +5,12 @@ package input
 import (
 	"image"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -75,6 +77,15 @@ func TestRouterAcceptsTransfer(t *testing.T) {
 	}
 }
 
+// drop returns the events a platform queues when data of type mime
+// is dropped at pos from another application.
+func drop(pos f32.Point, mime string, open func() io.ReadCloser) []event.Event {
+	return []event.Event{
+		TransferOfferEvent{Types: []string{mime}},
+		transfer.DataEvent{Method: transfer.Drop, Position: pos, Type: mime, Open: open},
+	}
+}
+
 func TestExternalDrop(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -130,14 +141,13 @@ func TestExternalDrop(t *testing.T) {
 			r.Frame(&ops)
 			const content = "file:///tmp/a.txt\r\nfile:///tmp/b.png\r\n"
 			opened := 0
-			r.Queue(DropEvent{
-				Position: test.position,
-				Type:     "text/uri-list",
-				Open: func() io.ReadCloser {
-					opened++
-					return io.NopCloser(strings.NewReader(content))
-				},
-			})
+			if got, want := r.AcceptsTransferAt("text/uri-list", test.position), test.want >= 0; got != want {
+				t.Errorf("AcceptsTransferAt = %v, want %v", got, want)
+			}
+			r.Queue(drop(test.position, "text/uri-list", func() io.ReadCloser {
+				opened++
+				return io.NopCloser(strings.NewReader(content))
+			})...)
 			for i, filter := range filters {
 				evs := events(&r, -1, filter)
 				if filter.Type != "text/uri-list" {
@@ -166,10 +176,7 @@ func TestExternalDrop(t *testing.T) {
 					t.Fatalf("unexpected data: %q, %v", data, err)
 				}
 			}
-			wantOpened := 0
-			if test.want >= 0 {
-				wantOpened = 1
-			}
+			wantOpened := 1
 			if opened != wantOpened {
 				t.Fatalf("opened %d readers, want %d", opened, wantOpened)
 			}
@@ -188,11 +195,7 @@ func TestExternalDropUnclaimed(t *testing.T) {
 	r.Event(filter)
 	r.Frame(&ops)
 	reader := &dropReader{Reader: strings.NewReader("file:///tmp/a.txt\r\n")}
-	r.Queue(DropEvent{
-		Position: f32.Pt(10, 10),
-		Type:     filter.Type,
-		Open:     func() io.ReadCloser { return reader },
-	})
+	r.Queue(drop(f32.Pt(10, 10), filter.Type, func() io.ReadCloser { return reader })...)
 	if reader.closed {
 		t.Fatal("reader closed before the receiving frame")
 	}
@@ -215,14 +218,11 @@ func TestExternalDropReplay(t *testing.T) {
 	r.Event(filter)
 	r.Frame(&ops)
 	var readers []*dropReader
-	r.Queue(DropEvent{
-		Type: filter.Type,
-		Open: func() io.ReadCloser {
-			reader := &dropReader{Reader: strings.NewReader("file:///tmp/a.txt\r\n")}
-			readers = append(readers, reader)
-			return reader
-		},
-	})
+	r.Queue(drop(f32.Pt(0, 0), filter.Type, func() io.ReadCloser {
+		reader := &dropReader{Reader: strings.NewReader("file:///tmp/a.txt\r\n")}
+		readers = append(readers, reader)
+		return reader
+	})...)
 	// Executing a command reprocesses pending input before it is consumed.
 	r.Source().Execute(op.InvalidateCmd{})
 	evs := events(&r, -1, filter)
@@ -240,11 +240,92 @@ func TestExternalDropReplay(t *testing.T) {
 		t.Fatal("replayed drop delivered twice")
 	}
 	r.Frame(&ops)
-	if len(readers) != 2 || !readers[0].closed || readers[1].closed {
-		t.Fatal("replay must close the unused reader and preserve the claimed reader")
+	if len(readers) != 1 || readers[0].closed {
+		t.Fatal("replay must preserve the claimed reader")
 	}
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExternalTransferReplayWithoutTargets(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		initial []string
+		update  event.Event
+		want    bool
+	}{
+		{
+			name:   "initiate",
+			update: TransferOfferEvent{Types: []string{"text/plain"}},
+			want:   true,
+		},
+		{
+			name:    "types changed",
+			initial: []string{"text/plain"},
+			update:  TransferOfferEvent{Types: []string{"image/png"}},
+			want:    true,
+		},
+		{
+			name:    "cancel",
+			initial: []string{"text/plain"},
+			update:  transfer.CancelEvent{},
+		},
+		{
+			name:    "drop",
+			initial: []string{"text/plain"},
+			update: transfer.DataEvent{
+				Method:   transfer.Drop,
+				Position: f32.Pt(5, 5),
+				Type:     "text/plain",
+				Open:     payload("drop"),
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, command := range []struct {
+				name     string
+				deferred bool
+			}{
+				{name: "immediate"},
+				{name: "deferred", deferred: true},
+			} {
+				t.Run(command.name, func(t *testing.T) {
+					var r Router
+					var ops op.Ops
+					var target int
+					pointerFilter := pointer.Filter{Target: &target, Kinds: pointer.Enter | pointer.Move}
+					focusFilter := key.FocusFilter{Target: &target}
+					event.Op(&ops, &target)
+					events(&r, -1, pointerFilter, focusFilter)
+					r.Frame(&ops)
+					r.Queue(TransferOfferEvent{Types: test.initial})
+					r.Frame(&ops)
+					events(&r, -1, pointerFilter, focusFilter)
+					r.Queue(
+						pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(5, 5)},
+						test.update,
+					)
+					if command.deferred {
+						r.Source().Execute(key.FocusCmd{Tag: &target})
+					} else {
+						r.Source().Execute(op.InvalidateCmd{})
+					}
+					filters := []event.Filter{
+						transfer.TargetFilter{Target: &target, Type: "text/plain"},
+						transfer.TargetFilter{Target: &target, Type: "image/png"},
+					}
+					assertEventSequence(t, events(&r, -1, filters...))
+					r.Frame(&ops)
+					evts := events(&r, -1, filters...)
+					if !test.want {
+						assertEventSequence(t, evts)
+					} else {
+						assertEventSequence(t, evts, transfer.InitiateEvent{})
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -259,14 +340,11 @@ func TestExternalDropDeferred(t *testing.T) {
 	r.Frame(&ops)
 	events(&r, -1, focus)
 	var readers []*dropReader
-	r.Queue(DropEvent{
-		Type: filter.Type,
-		Open: func() io.ReadCloser {
-			reader := &dropReader{Reader: strings.NewReader("file:///tmp/a.txt\r\n")}
-			readers = append(readers, reader)
-			return reader
-		},
-	})
+	r.Queue(drop(f32.Pt(0, 0), filter.Type, func() io.ReadCloser {
+		reader := &dropReader{Reader: strings.NewReader("file:///tmp/a.txt\r\n")}
+		readers = append(readers, reader)
+		return reader
+	})...)
 	// Focus was already polled, so this command must wait for the next frame.
 	r.Source().Execute(key.FocusCmd{Tag: &tag})
 	assertEventSequence(t, events(&r, -1, filter))
@@ -282,17 +360,185 @@ func TestExternalDropDeferred(t *testing.T) {
 	if err != nil || string(data) != "file:///tmp/a.txt\r\n" {
 		t.Fatalf("deferred data = %q, %v", data, err)
 	}
-	if len(readers) != 2 || !readers[0].closed || readers[1].closed {
-		t.Fatal("deferral must close the unused reader and preserve the claimed reader")
+	if len(readers) != 1 || readers[0].closed {
+		t.Fatal("deferral must preserve the claimed reader")
 	}
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
 
+func TestClipboardDuringExternalDrag(t *testing.T) {
+	var r Router
+	var ops op.Ops
+	var target, receiver int
+	const mime = "text/uri-list"
+	dropFilter := transfer.TargetFilter{Target: &target, Type: mime}
+	clipFilter := transfer.TargetFilter{Target: &receiver, Type: mime}
+	event.Op(&ops, &target)
+	events(&r, -1, dropFilter)
+	r.Frame(&ops)
+	r.Source().Execute(clipboard.ReadCmd{Tag: &receiver})
+	evts := drop(f32.Pt(5, 5), mime, payload("drop"))
+	// The clipboard data arrives while the file is dragged.
+	evts = slices.Insert(evts, 1, event.Event(transfer.DataEvent{Type: mime, Open: payload("clipboard")}))
+	r.Queue(evts...)
+	clip := events(&r, -1, clipFilter)
+	assertEventTypeSequence(t, clip, transfer.DataEvent{})
+	dropped := events(&r, -1, dropFilter)
+	assertEventTypeSequence(t, dropped, transfer.InitiateEvent{}, transfer.DataEvent{}, transfer.CancelEvent{})
+	if t.Failed() {
+		return
+	}
+	assertData(t, clip[0], "clipboard")
+	assertData(t, dropped[1], "drop")
+}
+
+func TestExternalTransferCancel(t *testing.T) {
+	var r Router
+	var ops op.Ops
+	var target int
+	const mime = "text/uri-list"
+	targetFilter := transfer.TargetFilter{Target: &target, Type: mime}
+	hoverFilter := pointer.Filter{Target: &target, Kinds: pointer.Enter | pointer.Leave | pointer.Drag}
+	area := clip.Rect(image.Rect(0, 0, 10, 10)).Push(&ops)
+	event.Op(&ops, &target)
+	area.Pop()
+	events(&r, -1, targetFilter, hoverFilter)
+	r.Frame(&ops)
+	start := TransferOfferEvent{Types: []string{mime}}
+	move := pointer.Event{Kind: pointer.Drag, Source: pointer.Mouse, Position: f32.Pt(5, 5)}
+	leave := pointer.Event{Kind: pointer.Drag, Source: pointer.Mouse, Position: f32.Pt(15, 5)}
+	r.Queue(start, move, leave, transfer.CancelEvent{})
+	assertEventTypeSequence(t, events(&r, -1, targetFilter), transfer.InitiateEvent{}, transfer.CancelEvent{})
+	assertEventSequence(t, events(&r, -1, hoverFilter))
+	// Platform drag events don't enter pointer routing.
+	r.Queue(move)
+	assertEventSequence(t, events(&r, -1, hoverFilter))
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(5, 5)})
+	assertEventPointerTypeSequence(t, events(&r, -1, hoverFilter), pointer.Enter)
+	r.Queue(start, move)
+	assertEventTypeSequence(t, events(&r, -1, targetFilter), transfer.InitiateEvent{})
+	assertEventSequence(t, events(&r, -1, hoverFilter))
+}
+
+func TestTextInputStatePreservesQueuedDragCancel(test *testing.T) {
+	var router Router
+	var ops op.Ops
+	target := transfer.TargetFilter{Target: new(int), Type: "text/plain"}
+	event.Op(&ops, target.Target)
+	router.Event(target)
+	router.Frame(&ops)
+	start := TransferOfferEvent{Types: []string{target.Type}}
+	router.Queue(start)
+	assertEventSequence(test, events(&router, -1, target), transfer.InitiateEvent{})
+	router.Queue(transfer.CancelEvent{})
+	router.TextInputState()
+	router.Queue(start)
+	assertEventSequence(test, events(&router, -1, target), transfer.CancelEvent{}, transfer.InitiateEvent{})
+}
+
+func TestExternalTransferMIMEIntersection(t *testing.T) {
+	var r Router
+	var ops op.Ops
+	var imageTarget, textTarget int
+	imageFilter := transfer.TargetFilter{Target: &imageTarget, Type: "image/png"}
+	textFilter := transfer.TargetFilter{Target: &textTarget, Type: "text/plain"}
+	event.Op(&ops, &imageTarget)
+	event.Op(&ops, &textTarget)
+	events(&r, -1, imageFilter, textFilter)
+	r.Frame(&ops)
+	r.Queue(TransferOfferEvent{Types: []string{"text/plain", "image/png", "image/png"}})
+	assertEventSequence(t, events(&r, -1, imageFilter), transfer.InitiateEvent{})
+	assertEventSequence(t, events(&r, -1, textFilter), transfer.InitiateEvent{})
+	r.Queue(transfer.CancelEvent{})
+	assertEventTypeSequence(t, events(&r, -1, imageFilter), transfer.CancelEvent{})
+	assertEventTypeSequence(t, events(&r, -1, textFilter), transfer.CancelEvent{})
+}
+
+func TestExternalTransferTargetsUpdateWithFrames(t *testing.T) {
+	var r Router
+	var ops op.Ops
+	var first, second int
+	firstFilter := transfer.TargetFilter{Target: &first, Type: "file"}
+	secondFilter := transfer.TargetFilter{Target: &second, Type: "file"}
+	event.Op(&ops, &first)
+	r.Event(firstFilter)
+	r.Frame(&ops)
+	r.Queue(TransferOfferEvent{Types: []string{"file"}})
+	assertEventTypeSequence(t, events(&r, -1, firstFilter), transfer.InitiateEvent{})
+
+	ops.Reset()
+	event.Op(&ops, &second)
+	r.Event(firstFilter)
+	r.Event(secondFilter)
+	r.Frame(&ops)
+	assertEventTypeSequence(t, events(&r, -1, firstFilter), transfer.CancelEvent{})
+	assertEventTypeSequence(t, events(&r, -1, secondFilter), transfer.InitiateEvent{})
+
+	r.Queue(transfer.CancelEvent{})
+	assertEventTypeSequence(t, events(&r, -1, secondFilter), transfer.CancelEvent{})
+}
+
+func TestExternalDropDoesNotRoutePointerEvents(t *testing.T) {
+	var r Router
+	var ops op.Ops
+	var target int
+	const mime = "text/uri-list"
+	filter := transfer.TargetFilter{Target: &target, Type: mime}
+	hoverFilter := pointer.Filter{Target: &target, Kinds: pointer.Enter | pointer.Leave | pointer.Drag}
+	area := clip.Rect(image.Rect(0, 0, 10, 10)).Push(&ops)
+	event.Op(&ops, &target)
+	area.Pop()
+	events(&r, -1, filter, hoverFilter)
+	r.Frame(&ops)
+	evts := drop(f32.Pt(5, 5), mime, payload("file"))
+	r.Queue(evts...)
+	evs := events(&r, -1, filter)
+	assertEventTypeSequence(t, evs, transfer.InitiateEvent{}, transfer.DataEvent{}, transfer.CancelEvent{})
+	if !t.Failed() {
+		assertData(t, evs[1], "file")
+	}
+	assertEventSequence(t, events(&r, -1, hoverFilter))
+}
+
+// payload returns a DataEvent.Open function for data.
+func payload(data string) func() io.ReadCloser {
+	return func() io.ReadCloser {
+		return io.NopCloser(strings.NewReader(data))
+	}
+}
+
+func assertData(t *testing.T, e event.Event, want string) {
+	t.Helper()
+	r := e.(transfer.DataEvent).Open()
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil || string(data) != want {
+		t.Errorf("data = %q, %v; want %q", data, err, want)
+	}
+}
+
 type dropReader struct {
 	*strings.Reader
 	closed bool
+}
+
+func TestCloseDragTransfers(t *testing.T) {
+	const mime = "text/plain"
+	var router Router
+	var ops op.Ops
+	target := transfer.TargetFilter{Target: new(int), Type: mime}
+	router.Event(target)
+	event.Op(&ops, target.Target)
+	router.Frame(&ops)
+	unclaimed := &dropReader{Reader: strings.NewReader("unclaimed")}
+	router.Queue(drop(f32.Pt(25, 5), mime, func() io.ReadCloser { return unclaimed })...)
+	router.CloseTransfers()
+	router.CloseTransfers()
+	if !unclaimed.closed {
+		t.Fatal("unclaimed drop reader was not closed")
+	}
 }
 
 func (r *dropReader) Close() error {
