@@ -10,7 +10,6 @@ import (
 	"io"
 	"runtime"
 	"runtime/cgo"
-	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -21,7 +20,6 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
-	"gioui.org/io/transfer"
 	"gioui.org/op"
 	"gioui.org/unit"
 
@@ -429,12 +427,7 @@ func (w *window) ReadClipboard() {
 		defer C.CFRelease(cstr)
 	}
 	content := nsstringToString(cstr)
-	w.ProcessEvent(transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(content))
-		},
-	})
+	w.ProcessEvent(clipboardEvent(content))
 }
 
 func (w *window) WriteClipboard(c clipboardContent) {
@@ -592,8 +585,14 @@ func (w *window) EditorStateChanged(old, new editorState) {
 	}
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {
-	C.setFileDrop(w.view, C.bool(enabled))
+func (w *window) SetDropTypes(types []string) {
+	for _, mime := range types {
+		if mime == fileDropType {
+			C.setFileDrop(w.view, true)
+			return
+		}
+	}
+	C.setFileDrop(w.view, false)
 }
 
 func (w *window) ShowTextInput(show bool) {}
@@ -782,7 +781,10 @@ func gio_onFileDrop(h C.uintptr_t, paths C.CFTypeRef, count C.NSUInteger, x, y C
 	if len(files) > 0 {
 		pos := f32.Point{X: float32(x) * w.scale, Y: float32(y) * w.scale}
 		w.ProcessEvent(input.TransferOfferEvent{Types: []string{fileDropType}})
-		w.ProcessEvent(fileDropEvent(pos, files))
+		w.ProcessEvent(input.TransferDropEvent{
+			Position: pos,
+			Open:     func(string) io.ReadCloser { return fileDropReader(files) },
+		})
 	}
 }
 

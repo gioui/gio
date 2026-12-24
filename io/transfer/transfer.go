@@ -1,27 +1,15 @@
+// SPDX-License-Identifier: Unlicense OR MIT
+
 // Package transfer contains operations and events for brokering data transfers.
 //
 // The transfer protocol is as follows:
 //
-//   - Data sources use [SourceFilter] to receive a [RequestEvent] when data is
-//     requested. Sources respond to requests with [OfferCmd].
-//   - Data targets use [TargetFilter] to receive data through a [DataEvent].
-//     The target must close the reader returned by [DataEvent.Open] after use.
-//
-// When a user initiates a pointer-guided drag and drop transfer, the
-// potential targets receive an InitiateEvent.
-// Potential targets are targets with at least one MIME type in common
-// with the source. When a drag gesture completes, a CancelEvent is sent
-// to the source and all potential targets.
-//
-// The RequestEvent is sent to the source upon drop.
-//
-// Files dropped from another application use the MIME type "text/uri-list".
-// [DataEvent.Open] returns file URIs separated by CRLF, not file contents.
-// The platform supplies the data.
-//
-// File drops are currently supported on Windows and macOS. These implementations
-// report the drop after the files are released. Targets receive [InitiateEvent]
-// and [CancelEvent] at that point; the selected target also receives [DataEvent].
+//   - Data sources use [SourceFilter] to declare the MIME types they offer.
+//   - When a drag begins, the active source receives an [InitiateSourceEvent].
+//   - When a drop target requests data, the source receives a [SourceEvent].
+//   - Drop targets receive an [InitiateTargetEvent] when a drag is offered.
+//   - The target that receives the drop gets a [TargetEvent].
+//   - A [CancelEvent] tells a source or target to clear its drag state.
 package transfer
 
 import (
@@ -31,23 +19,7 @@ import (
 	"gioui.org/io/event"
 )
 
-// OfferCmd is used by data sources as a response to a RequestEvent.
-type OfferCmd struct {
-	Tag event.Tag
-	// Type is the MIME type of Data.
-	// It must be the Type from the corresponding RequestEvent.
-	Type string
-	// Data contains the offered data. It is closed when the
-	// transfer is complete or cancelled.
-	// Data must be kept valid until closed, and it may be used from
-	// a goroutine separate from the one processing the frame.
-	Data io.ReadCloser
-}
-
-func (OfferCmd) ImplementsCommand() {}
-
-// SourceFilter filters for any [RequestEvent] that match a MIME type
-// as well as [InitiateEvent] and [CancelEvent].
+// SourceFilter filters for [InitiateSourceEvent], [SourceEvent], and [CancelEvent].
 // Use multiple filters to offer multiple types.
 type SourceFilter struct {
 	// Target is a tag included in a previous event.Op.
@@ -56,33 +28,42 @@ type SourceFilter struct {
 	Type string
 }
 
-// TargetFilter filters for any [DataEvent] whose type matches a MIME type
-// as well as [InitiateEvent] and [CancelEvent]. Use multiple filters to accept
-// multiple types.
+// TargetFilter filters for [TargetEvent], [InitiateTargetEvent] and [CancelEvent].
+// Use multiple filters with the same tag to accept multiple MIME types.
+// Clipboard receivers need not register an input area with [event.Op].
 type TargetFilter struct {
-	// Target is a tag included in a previous event.Op.
+	// Target is the tag passed to event.Op for drops or clipboard.ReadCmd for pastes.
 	Target event.Tag
 	// Type is the MIME type accepted by this target.
 	Type string
 }
 
-// RequestEvent requests data from a data source. The source must
-// respond with an OfferCmd.
-type RequestEvent struct {
-	// Type is the first matched type between the source and the target.
+// InitiateSourceEvent is sent to the active data source when a drag begins.
+type InitiateSourceEvent struct{}
+
+func (InitiateSourceEvent) ImplementsEvent() {}
+
+// SourceEvent is sent to a drag source when the drop target requests
+// the transfer data.
+type SourceEvent struct {
+	// Type is the MIME type of the requested data.
 	Type string
+	// Open returns a writer for the requested data.
+	// Call Open at most once, in the frame that receives the event.
+	// If Open isn't called in that frame, the transfer is canceled.
+	// Write to and close the writer in a separate goroutine.
+	Open func() io.WriteCloser
 }
 
-func (RequestEvent) ImplementsEvent() {}
+func (SourceEvent) ImplementsEvent() {}
 
-// InitiateEvent is sent to potential data targets when a drag-and-drop
-// transfer gesture is initiated.
-type InitiateEvent struct{}
+// InitiateTargetEvent is sent to drop targets when a drag is offered.
+type InitiateTargetEvent struct{}
 
-func (InitiateEvent) ImplementsEvent() {}
+func (InitiateTargetEvent) ImplementsEvent() {}
 
 // CancelEvent is sent to data sources and targets to cancel the
-// effects of an InitiateEvent.
+// effects of an InitiateSourceEvent or InitiateTargetEvent.
 type CancelEvent struct{}
 
 func (CancelEvent) ImplementsEvent() {}
@@ -97,23 +78,25 @@ const (
 	Drop
 )
 
-// DataEvent is sent to the target receiving the transfer.
-type DataEvent struct {
+// TargetEvent is sent to the target receiving the transfer.
+type TargetEvent struct {
 	// Method specifies the transfer method.
 	Method DataMethod
 	// Position is the drop location in window coordinates.
 	// It is only meaningful when Method is Drop.
 	Position f32.Point
-	// Type is the MIME type of Data.
-	Type string
-	// Open returns the transfer data. It is only valid to call Open in the frame
-	// the DataEvent is received. The caller must close the return value after use.
+	// Types lists the MIME types available to this target.
+	Types []string
+	// Open returns a reader for mime, or nil if mime is unavailable.
+	// Call Open at most once, in the frame that receives the event.
+	// The caller must close the returned reader.
+	// For [Drop], read and close the reader in a separate goroutine.
 	// For file drops of type "text/uri-list", the reader returns file URIs
 	// separated by newlines, not the contents of the files.
-	Open func() io.ReadCloser
+	Open func(mime string) io.ReadCloser
 }
 
-func (DataEvent) ImplementsEvent() {}
+func (TargetEvent) ImplementsEvent() {}
 
 func (SourceFilter) ImplementsFilter() {}
 func (TargetFilter) ImplementsFilter() {}

@@ -29,7 +29,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -43,7 +42,6 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
-	"gioui.org/io/transfer"
 	"gioui.org/op"
 	"gioui.org/unit"
 
@@ -160,6 +158,8 @@ func (w *x11Window) ReadClipboard() {
 	C.XDeleteProperty(w.x, w.xw, w.atoms.clipboardContent)
 	C.XConvertSelection(w.x, w.atoms.clipboard, w.atoms.utf8string, w.atoms.clipboardContent, w.xw, C.CurrentTime)
 }
+
+func (w *x11Window) SetDropTypes([]string) {}
 
 func (w *x11Window) WriteClipboard(c clipboardContent) {
 	w.clipboard = c
@@ -333,8 +333,6 @@ func (w *x11Window) SetCursor(cursor pointer.Cursor) {
 	// XDefineCursor will use the default cursor.
 	C.XDefineCursor(w.x, w.xw, c)
 }
-
-func (w *x11Window) SetFileDropEnabled(enabled bool) {}
 
 func (w *x11Window) ShowTextInput(show bool) {}
 
@@ -772,12 +770,7 @@ func (h *x11EventHandler) handleEvents() bool {
 				break
 			}
 			str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
-			w.ProcessEvent(transfer.DataEvent{
-				Type: "application/text",
-				Open: func() io.ReadCloser {
-					return io.NopCloser(strings.NewReader(str))
-				},
-			})
+			w.ProcessEvent(clipboardEvent(str))
 		case C.SelectionRequest:
 			cevt := (*C.XSelectionRequestEvent)(unsafe.Pointer(xev))
 			// reply tells the requestor that the data is in property, or,

@@ -469,11 +469,11 @@ func (e *Editor) processKey(gtx layout.Context) (EditorEvent, bool) {
 				return submitEvent, true
 			}
 		// Complete a paste event, initiated by Shortcut-V in Editor.command().
-		case transfer.DataEvent:
-			if e.ReadOnly {
+		case transfer.TargetEvent:
+			if e.ReadOnly || ke.Method != transfer.Clipboard {
 				break
 			}
-			reader := ke.Open()
+			reader := ke.Open("application/text")
 			if reader == nil {
 				break
 			}

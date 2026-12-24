@@ -217,7 +217,7 @@ type window struct {
 	wsize        image.Point // window config size before going fullscreen or maximized
 	inCompositor bool        // window is moving or being resized
 
-	clipReads chan transfer.DataEvent
+	clipReads chan transfer.TargetEvent
 
 	wakeups chan struct{}
 
@@ -366,7 +366,7 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 		ppdp:      ppdp,
 		ppsp:      ppdp,
 		wakeups:   make(chan struct{}, 1),
-		clipReads: make(chan transfer.DataEvent, 1),
+		clipReads: make(chan transfer.TargetEvent, 1),
 	}
 	// Default to server-side decorations.
 	if w.decor != nil {
@@ -1074,12 +1074,7 @@ func (w *window) ReadClipboard() {
 	go func() {
 		defer r.Close()
 		data, _ := io.ReadAll(r)
-		e := transfer.DataEvent{
-			Type: "application/text",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(bytes.NewReader(data))
-			},
-		}
+		e := clipboardEvent(string(data))
 		select {
 		case w.clipReads <- e:
 			w.disp.wakeup()
@@ -2026,7 +2021,7 @@ func (w *window) surface() (*C.struct_wl_surface, int, int) {
 	return w.surf, sz.X, sz.Y
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {}
+func (w *window) SetDropTypes([]string) {}
 
 func (w *window) ShowTextInput(show bool) {
 	w.textInput = show

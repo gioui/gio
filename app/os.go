@@ -6,6 +6,8 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"io"
+	"strings"
 
 	"gioui.org/io/event"
 	"gioui.org/io/key"
@@ -14,6 +16,7 @@ import (
 	"gioui.org/gpu"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
+	"gioui.org/io/transfer"
 	"gioui.org/unit"
 )
 
@@ -193,12 +196,11 @@ type driver interface {
 	ReadClipboard()
 	// WriteClipboard requests a clipboard write.
 	WriteClipboard(c clipboardContent)
+	SetDropTypes(types []string)
 	// Configure the window.
 	Configure([]Option)
 	// SetCursor updates the current cursor to name.
 	SetCursor(cursor pointer.Cursor)
-	// SetFileDropEnabled enables or disables file drops for the window.
-	SetFileDropEnabled(enabled bool)
 	// Perform actions on the window.
 	Perform(system.Action)
 	// EditorStateChanged notifies the driver that the editor state changed.
@@ -218,6 +220,18 @@ type clipboardContent struct {
 	// sensitive marks data for clipboard managers where the platform
 	// supports it, see [gioui.org/io/clipboard.WriteCmd].
 	sensitive bool
+}
+
+func clipboardEvent(content string) transfer.TargetEvent {
+	return transfer.TargetEvent{
+		Types: []string{"application/text"},
+		Open: func(mime string) io.ReadCloser {
+			if mime != "application/text" {
+				return nil
+			}
+			return io.NopCloser(strings.NewReader(content))
+		},
+	}
 }
 
 type windowRendezvous struct {

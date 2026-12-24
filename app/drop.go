@@ -7,24 +7,58 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
-
-	"gioui.org/f32"
-	"gioui.org/io/transfer"
+	"time"
 )
 
 // fileDropType is the MIME type for file URI lists.
 const fileDropType = "text/uri-list"
 
-func platformDrop(pos f32.Point, mime string, reader io.ReadCloser) transfer.DataEvent {
-	return transfer.DataEvent{
-		Method:   transfer.Drop,
-		Position: pos,
-		Type:     mime,
-		Open:     func() io.ReadCloser { return reader },
+func (loop *eventLoop) drawTransferFrame() {
+	if loop.delivering {
+		panic("app: reentrant transfer frame")
 	}
+	win := loop.win.w
+	loop.win.ProcessEvent(frameEvent{
+		FrameEvent: FrameEvent{
+			Now:    time.Now(),
+			Size:   win.lastFrame.size,
+			Metric: win.metric,
+		},
+		Sync: win.lastFrame.sync,
+	})
+	loop.FlushEvents()
 }
 
-func fileDropEvent(pos f32.Point, paths []string) transfer.DataEvent {
+// dropReader waits for the UI thread to fetch the data after the frame returns.
+type dropReader struct {
+	ready  chan io.ReadCloser
+	reader io.ReadCloser
+}
+
+func (drop *dropReader) deliver(reader io.ReadCloser, err error) bool {
+	if err != nil {
+		reader = errReader{err}
+	}
+	drop.ready <- reader
+	return err == nil
+}
+
+func (drop *dropReader) wait() io.ReadCloser {
+	if drop.reader == nil {
+		drop.reader = <-drop.ready
+	}
+	return drop.reader
+}
+
+func (drop *dropReader) Read(buf []byte) (int, error) { return drop.wait().Read(buf) }
+func (drop *dropReader) Close() error                 { return drop.wait().Close() }
+
+type errReader struct{ err error }
+
+func (reader errReader) Read([]byte) (int, error) { return 0, reader.err }
+func (reader errReader) Close() error             { return nil }
+
+func fileDropReader(paths []string) io.ReadCloser {
 	var data strings.Builder
 	for _, path := range paths {
 		path = filepath.ToSlash(path)
@@ -42,5 +76,5 @@ func fileDropEvent(pos f32.Point, paths []string) transfer.DataEvent {
 		data.WriteString(u.String())
 		data.WriteString("\r\n")
 	}
-	return platformDrop(pos, fileDropType, io.NopCloser(strings.NewReader(data.String())))
+	return io.NopCloser(strings.NewReader(data.String()))
 }
