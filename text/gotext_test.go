@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	nsareg "eliasnaur.com/font/noto/sans/arabic/regular"
+	testfonts "github.com/go-text/typesetting-utils/opentype"
 	"github.com/go-text/typesetting/font"
+	gotextot "github.com/go-text/typesetting/font/opentype"
 	"github.com/go-text/typesetting/shaping"
 	"golang.org/x/image/font/gofont/goregular"
 	"golang.org/x/image/math/fixed"
@@ -69,6 +71,57 @@ func TestNoFaces(t *testing.T) {
 		MaxWidth: 2000,
 		Locale:   english,
 	}, []rune("✨ⷽℎ↞⋇ⱜ⪫⢡⽛⣦␆Ⱨⳏ⳯⒛⭣╎⌞⟻⢇┃➡⬎⩱⸇ⷎ⟅▤⼶⇺⩳⎏⤬⬞ⴈ⋠⿶⢒₍☟⽂ⶦ⫰⭢⌹∼▀⾯⧂❽⩏ⓖ⟅⤔⍇␋⽓ₑ⢳⠑❂⊪⢘⽨⃯▴ⷿ"))
+}
+
+// TestVariableFontWeight ensures that a variable font is shaped and drawn at the
+// requested weight, not at its default one.
+func TestVariableFontWeight(t *testing.T) {
+	ttf, err := testfonts.Files.ReadFile("common/SourceSans-VF.ttf") // weights 200 to 900, 200 by default
+	if err != nil {
+		t.Fatal(err)
+	}
+	face, err := opentype.Parse(ttf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaper := testShaper(face)
+
+	for _, tc := range []struct {
+		name   string
+		weight giofont.Weight
+		wght   float32
+	}{
+		{name: "normal", weight: giofont.Normal, wght: 400},
+		{name: "bold", weight: giofont.Bold, wght: 700},
+		{name: "normal again", weight: giofont.Normal, wght: 400},
+		{name: "font default", weight: giofont.ExtraLight, wght: 200},
+		{name: "lighter than the font", weight: giofont.Thin, wght: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := face.Face()
+			want.SetVariations([]font.Variation{{Tag: gotextot.MustNewTag("wght"), Value: tc.wght}})
+			gid, ok := want.NominalGlyph('A')
+			if !ok {
+				t.Fatal("the font has no A")
+			}
+
+			doc := shaper.LayoutString(Parameters{
+				Font:     giofont.Font{Weight: tc.weight},
+				PxPerEm:  fixed.I(int(want.Upem())),
+				MaxWidth: 1e6,
+				Locale:   english,
+			}, "A")
+			g := doc.lines[0].runs[0].Glyphs[0]
+			if got, want := g.advance.Round(), int(math.Round(float64(want.HorizontalAdvance(gid)))); got != want {
+				t.Errorf("got advance %d, expected %d", got, want)
+			}
+			_, faceIdx, _ := splitGlyphID(g.id)
+			got, _ := shaper.faces[faceIdx].GlyphExtents(gid)
+			if want, _ := want.GlyphExtents(gid); got != want {
+				t.Errorf("got outline %v, expected %v", got, want)
+			}
+		})
+	}
 }
 
 func TestAlignWidth(t *testing.T) {
