@@ -15,4 +15,7 @@ require (
 
 require golang.org/x/net v0.48.0
 
-require github.com/godbus/dbus/v5 v5.2.2
+require (
+	github.com/go-text/typesetting-utils v0.0.0-20260419141703-4ffe8874dabc
+	github.com/godbus/dbus/v5 v5.2.2
+)

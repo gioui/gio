@@ -206,7 +206,11 @@ type shaperImpl struct {
 	faceToIndex  map[*font.Font]int
 	faceMeta     []giofont.Font
 	defaultFaces []string
-	logger       interface {
+	// weight is the font weight of the text being shaped.
+	weight giofont.Weight
+	// weightedFaces caches the results of faceForWeight.
+	weightedFaces map[weightedFont]*font.Face
+	logger        interface {
 		Printf(format string, args ...any)
 	}
 	parser parser
@@ -224,6 +228,12 @@ type shaperImpl struct {
 
 	// bitmapGlyphCache caches extracted bitmap glyph images.
 	bitmapGlyphCache bitmapCache
+}
+
+// weightedFont identifies a variable font set to a weight.
+type weightedFont struct {
+	font   *font.Font
+	weight giofont.Weight
 }
 
 // debugLogger only logs messages if debug.Text is true.
@@ -246,6 +256,7 @@ func newShaperImpl(systemFonts bool, collection []FontFace) *shaperImpl {
 	shaper.logger = newDebugLogger()
 	shaper.fontMap = fontscan.NewFontMap(shaper.logger)
 	shaper.faceToIndex = make(map[*font.Font]int)
+	shaper.weightedFaces = make(map[weightedFont]*font.Face)
 	if systemFonts {
 		str, err := os.UserCacheDir()
 		if err != nil {
@@ -296,10 +307,35 @@ func (s *shaperImpl) ResolveFace(r rune) *font.Face {
 			Family: family,
 			Aspect: aspect,
 		})
+		if weighted := s.faceForWeight(face); weighted != face {
+			face, md.Weight = weighted, s.weight
+		}
 		s.addFace(face, md)
 		return face
 	}
 	return nil
+}
+
+// faceForWeight returns face set to the weight of the text being shaped, or
+// face itself if it is not variable or already has that weight by default.
+func (s *shaperImpl) faceForWeight(face *font.Face) *font.Face {
+	key := weightedFont{font: face.Font, weight: s.weight}
+	if f, ok := s.weightedFaces[key]; ok {
+		return f
+	}
+	// Faces are told apart by their font, both by faceToIndex and by the
+	// harfbuzz shaper's cache, so each weight needs its own.
+	fnt := *face.Font
+	weighted := font.NewFace(&fnt)
+	weighted.SetVariations([]font.Variation{{
+		Tag:   gotextot.MustNewTag("wght"),
+		Value: float32(opentype.FontToDescription(giofont.Font{Weight: s.weight}).Aspect.Weight),
+	}})
+	if !slices.ContainsFunc(weighted.Coords(), func(c font.VarCoord) bool { return c != 0 }) {
+		weighted = face
+	}
+	s.weightedFaces[key] = weighted
+	return weighted
 }
 
 func (s *shaperImpl) SetScript(script language.Script) {
@@ -396,6 +432,7 @@ func (s *shaperImpl) shapeAndWrapText(params Parameters, txt []rune) (_ []shapin
 		BreakPolicy:                   wrapPolicyToGoText(params.WrapPolicy),
 		DisableTrailingWhitespaceTrim: params.DisableSpaceTrim,
 	}
+	s.weight = params.Font.Weight
 	families := s.defaultFaces
 	if params.Font.Typeface != "" {
 		parsed, err := s.parser.parse(string(params.Font.Typeface))
