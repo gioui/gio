@@ -613,12 +613,16 @@ func Java_org_gioui_GioView_onFocusChange(env *C.JNIEnv, class C.jclass, view C.
 //export Java_org_gioui_GioView_onWindowInsets
 func Java_org_gioui_GioView_onWindowInsets(env *C.JNIEnv, class C.jclass, view C.jlong, top, right, bottom, left C.jint) {
 	w := cgo.Handle(view).Value().(*window)
-	w.insets = pixelInsets{
+	insets := pixelInsets{
 		top:    int(top),
 		bottom: int(bottom),
 		left:   int(left),
 		right:  int(right),
 	}
+	if insets == w.insets {
+		return
+	}
+	w.insets = insets
 	w.draw(env, true)
 }
 
