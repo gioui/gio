@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -100,9 +101,8 @@ type wlDisplay struct {
 		read, write int
 	}
 
-	repeat        repeatState
-	poller        poller
-	readClipClose chan struct{}
+	repeat repeatState
+	poller poller
 }
 
 type wlSeat struct {
@@ -139,8 +139,8 @@ type wlSeat struct {
 	offerMimes []string
 	// clipboard is the wl_data_offer for the clipboard.
 	clipboard *C.struct_wl_data_offer
-	// mimeType is the chosen mime type of clipboard.
-	mimeType string
+	// clipboardMimes lists the MIME types offered by clipboard.
+	clipboardMimes []string
 
 	clipboardSource *wlDataSource
 	dragSource      *wlDataSource
@@ -150,9 +150,10 @@ type wlSeat struct {
 type wlDataSource struct {
 	source    *C.struct_wl_data_source
 	seat      *wlSeat
-	clipboard clipboard.WriteCmd
 	window    *callbacks
 	target    event.Tag
+	types     []string
+	sensitive bool
 }
 
 func (s *wlSeat) newDataSource(mimes []string) *wlDataSource {
@@ -184,6 +185,7 @@ func (s *wlDataSource) destroy() {
 	s.endGesture()
 	if s.seat.clipboardSource == s {
 		s.seat.clipboardSource = nil
+		s.window.ClipboardEnded()
 	}
 	delete(s.seat.sources, s)
 	callbackDelete(unsafe.Pointer(s.source))
@@ -320,8 +322,6 @@ type window struct {
 	wsize        image.Point // window config size before going fullscreen or maximized
 	inCompositor bool        // window is moving or being resized
 
-	clipReads chan transfer.TargetEvent
-
 	drops   map[*C.struct_wl_data_offer]<-chan bool
 	wakeups chan struct{}
 
@@ -352,9 +352,9 @@ type wlOutput struct {
 // in C is forbidden.
 var callbackMap sync.Map
 
-// clipboardMimeTypes is a list of supported clipboard mime types, in
+// clipboardMimeTypes is a list of plain-text clipboard mime type aliases, in
 // order of preference.
-var clipboardMimeTypes = []string{"text/plain;charset=utf8", "UTF8_STRING", "text/plain", "TEXT", "STRING"}
+var clipboardMimeTypes = []string{"text/plain;charset=utf-8", "text/plain;charset=utf8", "UTF8_STRING", "text/plain", "TEXT", "STRING"}
 
 var (
 	newWaylandEGLContext    func(w *window) (context, error)
@@ -389,46 +389,6 @@ func newWLWindow(callbacks *callbacks, options []Option) error {
 		Toplevel: unsafe.Pointer(w.topLvl),
 	})
 	return nil
-}
-
-func (d *wlDisplay) writeClipboard(content clipboard.WriteCmd) error {
-	s := d.seat
-	if s == nil {
-		return nil
-	}
-	// Clear old offer.
-	if s.clipboardSource != nil {
-		s.clipboardSource.destroy()
-	}
-	if s.dataDev == nil {
-		return nil
-	}
-	var mimes []string
-	// The hint is offered before the content, like the markers on the
-	// other platforms.
-	if content.Sensitive {
-		mimes = append(mimes, passwordManagerHintType)
-	}
-	mimes = append(mimes, clipboardMimeTypes...)
-	src := s.newDataSource(mimes)
-	if src == nil {
-		return nil
-	}
-	src.clipboard = content
-	s.clipboardSource = src
-	C.wl_data_device_set_selection(s.dataDev, src.source, s.serial)
-	return nil
-}
-
-func (d *wlDisplay) readClipboard() (io.ReadCloser, error) {
-	s := d.seat
-	if s == nil {
-		return nil, nil
-	}
-	if s.clipboard == nil {
-		return nil, nil
-	}
-	return receiveOffer(s.clipboard, s.mimeType)
 }
 
 // receiveOffer returns a reader for the data of offer in the mime format.
@@ -467,13 +427,12 @@ func (d *wlDisplay) createNativeWindow(options []Option) (*window, error) {
 	ppdp := detectUIScale()
 
 	w := &window{
-		disp:      d,
-		scale:     scale,
-		ppdp:      ppdp,
-		ppsp:      ppdp,
-		wakeups:   make(chan struct{}, 1),
-		clipReads: make(chan transfer.TargetEvent, 1),
-		drops:     make(map[*C.struct_wl_data_offer]<-chan bool),
+		disp:    d,
+		scale:   scale,
+		ppdp:    ppdp,
+		ppsp:    ppdp,
+		wakeups: make(chan struct{}, 1),
+		drops:   make(map[*C.struct_wl_data_offer]<-chan bool),
 	}
 	// Default to server-side decorations.
 	if w.decor != nil {
@@ -613,6 +572,7 @@ func (s *wlSeat) destroy() {
 	if s.clipboard != nil {
 		C.wl_data_offer_destroy(s.clipboard)
 		s.clipboard = nil
+		s.clipboardMimes = nil
 	}
 	if s.offer != nil {
 		C.wl_data_offer_destroy(s.offer)
@@ -989,22 +949,13 @@ func gio_onDataDeviceSelection(data unsafe.Pointer, dataDev *C.struct_wl_data_de
 	if s.clipboard != nil {
 		C.wl_data_offer_destroy(s.clipboard)
 		s.clipboard = nil
+		s.clipboardMimes = nil
 	}
 	if id == nil {
 		return
 	}
-	mimes := s.takeOffer(id)
-	for _, want := range clipboardMimeTypes {
-		for _, got := range mimes {
-			if want != got {
-				continue
-			}
-			s.clipboard = id
-			s.mimeType = got
-			return
-		}
-	}
-	C.wl_data_offer_destroy(id)
+	s.clipboard = id
+	s.clipboardMimes = s.takeOffer(id)
 }
 
 //export gio_onRegistryGlobalRemove
@@ -1281,39 +1232,83 @@ func gio_onPointerAxisDiscrete(data unsafe.Pointer, p *C.struct_wl_pointer, axis
 }
 
 func (w *window) ReadClipboard() {
-	if w.disp.readClipClose != nil {
+	s := w.disp.seat
+	if s == nil || s.clipboard == nil || len(s.clipboardMimes) == 0 {
+		w.ProcessEvent(emptyClipboardEvent())
 		return
 	}
-	r, err := w.disp.readClipboard()
-	if r == nil || err != nil {
-		return
-	}
-	wakeup, err := w.disp.dupWakeup()
-	if err != nil {
-		r.Close()
-		return
-	}
-	closeCh := make(chan struct{})
-	w.disp.readClipClose = closeCh
-	// Don't let slow clipboard transfers block event loop.
-	go func() {
-		defer r.Close()
-		defer syscall.Close(wakeup)
-		data, _ := io.ReadAll(r)
-		e := clipboardEvent(string(data))
-		select {
-		case w.clipReads <- e:
-			var oneByte [1]byte
-			syscall.Write(wakeup, oneByte[:])
-		case <-closeCh:
+	offer := s.clipboard
+	types := slices.Clone(s.clipboardMimes)
+	var textAlias string
+	if !slices.Contains(types, textMimeType) {
+		for _, want := range clipboardMimeTypes {
+			if slices.Contains(types, want) {
+				textAlias = want
+				types = append(types, textMimeType)
+				break
+			}
 		}
-	}()
+	}
+	w.ProcessEvent(transfer.TargetEvent{
+		Method: transfer.Clipboard,
+		Types:  types,
+		Open: func(mime string) io.ReadCloser {
+			if w.disp == nil || w.disp.seat == nil || w.disp.seat.clipboard != offer {
+				return nil
+			}
+			if !slices.Contains(types, mime) {
+				return nil
+			}
+			target := mime
+			if mime == textMimeType && textAlias != "" {
+				target = textAlias
+			}
+			pipe, err := receiveOffer(offer, target)
+			if err != nil {
+				return nil
+			}
+			return pipe
+		},
+	})
 }
 
 func (w *window) WriteClipboard(c clipboard.WriteCmd) {
-	w.w.readClipboardText(c, func(text string) {
-		w.disp.writeClipboard(clipboard.WriteCmd{Text: text, Sensitive: c.Sensitive})
-	})
+	s := w.disp.seat
+	if s == nil || s.dataDev == nil {
+		w.w.ClipboardEnded()
+		return
+	}
+	// Replace the previous offer without canceling the new Router owner.
+	if s.clipboardSource != nil {
+		old := s.clipboardSource
+		s.clipboardSource = nil
+		old.destroy()
+	}
+	var mimes []string
+	// The hint is offered before the content, like the markers on the
+	// other platforms.
+	if c.Sensitive {
+		mimes = append(mimes, passwordManagerHintType)
+	}
+	mimes = append(mimes, c.Types...)
+	if slices.Contains(c.Types, textMimeType) {
+		for _, alias := range clipboardMimeTypes {
+			if !slices.Contains(mimes, alias) {
+				mimes = append(mimes, alias)
+			}
+		}
+	}
+	src := s.newDataSource(mimes)
+	if src == nil {
+		w.w.ClipboardEnded()
+		return
+	}
+	src.window = w.w
+	src.target = c.Tag
+	src.types = c.Types
+	src.sensitive = c.Sensitive
+	s.clipboardSource = src
+	C.wl_data_device_set_selection(s.dataDev, src.source, s.serial)
 }
 
 func (w *window) Configure(options []Option) {
@@ -1661,9 +1656,6 @@ func (w *window) dispatch() {
 		return
 	}
 	select {
-	case e := <-w.clipReads:
-		w.disp.readClipClose = nil
-		w.ProcessEvent(e)
 	case <-w.wakeups:
 		w.w.Invalidate()
 	default:
@@ -1744,6 +1736,7 @@ func (w *window) startDrag() bool {
 	}
 	drag.window = w.w
 	drag.target = tag
+	drag.types = types
 	C.wl_data_source_set_actions(drag.source, C.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
 	C.wl_data_device_start_drag(s.dataDev, drag.source, w.surf, nil, s.dragSerial)
 	s.dragSource = drag
@@ -2083,26 +2076,22 @@ func gio_onDataSourceSend(data unsafe.Pointer, source *C.struct_wl_data_source, 
 	syscall.SetNonblock(int(fd), true)
 	file := os.NewFile(uintptr(fd), "transfer")
 	typ := C.GoString(mime)
-	if src.window != nil {
-		src.window.ProcessEvent(input.TransferRequestEvent{
-			Target:  src.target,
-			Type:    typ,
-			Open:    func() io.WriteCloser { return file },
-			Discard: func() { file.Close() },
-		})
+	if typ == passwordManagerHintType && src.sensitive {
+		go func() {
+			defer file.Close()
+			file.Write([]byte(passwordManagerHintValue))
+		}()
 		return
 	}
-	content := []byte(src.clipboard.Text)
-	if typ == passwordManagerHintType {
-		content = nil
-		if src.clipboard.Sensitive {
-			content = []byte(passwordManagerHintValue)
-		}
+	if !slices.Contains(src.types, typ) && slices.Contains(clipboardMimeTypes, typ) && slices.Contains(src.types, textMimeType) {
+		typ = textMimeType
 	}
-	go func() {
-		defer file.Close()
-		file.Write(content)
-	}()
+	src.window.ProcessEvent(input.TransferRequestEvent{
+		Target:  src.target,
+		Type:    typ,
+		Open:    func() io.WriteCloser { return file },
+		Discard: func() { file.Close() },
+	})
 }
 
 //export gio_onDataSourceCancelled
@@ -2470,10 +2459,6 @@ func (d *wlDisplay) destroy() {
 	if d.seat != nil {
 		d.seat.destroy()
 		d.seat = nil
-	}
-	if d.readClipClose != nil {
-		close(d.readClipClose)
-		d.readClipClose = nil
 	}
 	if d.notify.write != 0 {
 		syscall.Close(d.notify.write)
