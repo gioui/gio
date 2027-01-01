@@ -118,10 +118,14 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 				// Ignore; surfaceChanged is guaranteed to be called immediately after this.
 			}
 			@Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-				onSurfaceChanged(nhandle, getHolder().getSurface());
+				if (nhandle != 0) {
+					onSurfaceChanged(nhandle, getHolder().getSurface());
+				}
 			}
 			@Override public void surfaceDestroyed(SurfaceHolder holder) {
-				onSurfaceDestroyed(nhandle);
+				if (nhandle != 0) {
+					onSurfaceDestroyed(nhandle);
+				}
 			}
 		};
 		getHolder().addCallback(surfCallbacks);
@@ -319,7 +323,7 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 	}
 
 	@Override protected boolean dispatchHoverEvent(MotionEvent event) {
-		if (!accessManager.isTouchExplorationEnabled()) {
+		if (!accessManager.isTouchExplorationEnabled() || nhandle == 0) {
 			return super.dispatchHoverEvent(event);
 		}
 		switch (event.getAction()) {
@@ -406,6 +410,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 	}
 
 	@Override public InputConnection onCreateInputConnection(EditorInfo editor) {
+		if (nhandle == 0) {
+			return null;
+		}
 		Snippet snip = getSnippet();
 		editor.inputType = this.keyboardHint;
 		editor.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
@@ -495,6 +502,7 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 
 	protected void unregister() {
 		setOnFocusChangeListener(null);
+		Choreographer.getInstance().removeFrameCallback(this);
 		getHolder().removeCallback(surfCallbacks);
 		nhandle = 0;
 	}
@@ -615,6 +623,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public boolean deleteSurroundingText(int beforeChars, int afterChars) {
+			if (nhandle == 0) {
+				return false;
+			}
 			// translate before and after to runes.
 			int selStart = imeSelectionStart(nhandle);
 			int selEnd = imeSelectionEnd(nhandle);
@@ -624,11 +635,17 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public boolean finishComposingText() {
+			if (nhandle == 0) {
+				return false;
+			}
 			imeSetComposingRegion(nhandle, -1, -1);
 			return true;
 		}
 
 		@Override public int getCursorCapsMode(int reqModes) {
+			if (nhandle == 0) {
+				return 0;
+			}
 			Snippet snip = getSnippet();
 			int selStart = imeSelectionStart(nhandle);
 			int off = imeToUTF16(nhandle, selStart - snip.offset);
@@ -643,6 +660,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public CharSequence getSelectedText(int flags) {
+			if (nhandle == 0) {
+				return null;
+			}
 			Snippet snip = getSnippet();
 			int selStart = imeSelectionStart(nhandle);
 			int selEnd = imeSelectionEnd(nhandle);
@@ -651,6 +671,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public CharSequence getTextAfterCursor(int n, int flags) {
+			if (nhandle == 0) {
+				return null;
+			}
 			Snippet snip = getSnippet();
 			int selStart = imeSelectionStart(nhandle);
 			int selEnd = imeSelectionEnd(nhandle);
@@ -664,6 +687,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public CharSequence getTextBeforeCursor(int n, int flags) {
+			if (nhandle == 0) {
+				return null;
+			}
 			Snippet snip = getSnippet();
 			int selStart = imeSelectionStart(nhandle);
 			int selEnd = imeSelectionEnd(nhandle);
@@ -681,6 +707,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public boolean performEditorAction(int editorAction) {
+			if (nhandle == 0) {
+				return false;
+			}
 			long eventTime = SystemClock.uptimeMillis();
 			// Translate to enter key.
 			onKeyEvent(nhandle, KeyEvent.KEYCODE_ENTER, '\n', 0, true, eventTime);
@@ -697,12 +726,18 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public boolean sendKeyEvent(KeyEvent event) {
+			if (nhandle == 0) {
+				return false;
+			}
 			boolean pressed = event.getAction() == KeyEvent.ACTION_DOWN;
 			onKeyEvent(nhandle, event.getKeyCode(), event.getUnicodeChar(), event.getMetaState(), pressed, event.getEventTime());
 			return true;
 		}
 
 		@Override public boolean setComposingRegion(int startChars, int endChars) {
+			if (nhandle == 0) {
+				return false;
+			}
 			int compStart = imeToRunes(nhandle, startChars);
 			int compEnd = imeToRunes(nhandle, endChars);
 			imeSetComposingRegion(nhandle, compStart, compEnd);
@@ -710,6 +745,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public boolean setComposingText(CharSequence text, int relCursor) {
+			if (nhandle == 0) {
+				return false;
+			}
 			int start = imeComposingStart(nhandle);
 			int end = imeComposingEnd(nhandle);
 			if (start == -1 || end == -1) {
@@ -734,6 +772,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		@Override public boolean setSelection(int startChars, int endChars) {
+			if (nhandle == 0) {
+				return false;
+			}
 			int start = imeToRunes(nhandle, startChars);
 			int end = imeToRunes(nhandle, endChars);
 			imeSetSelection(nhandle, start, end);
@@ -757,6 +798,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		/*@Override*/ public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+			if (nhandle == 0) {
+				return false;
+			}
 			if (after > 0) {
 				int selEnd = imeSelectionEnd(nhandle);
 				imeReplace(nhandle, selEnd, selEnd + after, "");
@@ -769,6 +813,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 		}
 
 		/*@Override*/ public SurroundingText getSurroundingText(int beforeChars, int afterChars, int flags) {
+			if (nhandle == 0) {
+				return null;
+			}
 			Snippet snip = getSnippet();
 			int selStart = imeSelectionStart(nhandle);
 			int selEnd = imeSelectionEnd(nhandle);
@@ -823,6 +870,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 			private final int[] screenOff = new int[2];
 
 			@Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int viewId) {
+				if (nhandle == 0) {
+					return null;
+				}
 				AccessibilityNodeInfo info = null;
 				if (viewId == View.NO_ID) {
 					info = AccessibilityNodeInfo.obtain(GioView.this);
@@ -838,6 +888,9 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 			}
 
 			@Override public boolean performAction(int viewId, int action, Bundle arguments) {
+				if (nhandle == 0) {
+					return false;
+				}
 				if (viewId == View.NO_ID) {
 					return GioView.this.performAccessibilityAction(action, arguments);
 				}
