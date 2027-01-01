@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"runtime"
 	"structs"
+	"sync"
+	stdsyscall "syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -33,6 +35,80 @@ type CandidateForm struct {
 type Rect struct {
 	_                        structs.HostLayout
 	Left, Top, Right, Bottom int32
+}
+
+// Interface IDs from unknwn.h and oleidl.h in the Windows SDK.
+var (
+	iidIUnknown         = syscall.GUID{Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}}
+	iidIDropTarget      = syscall.GUID{Data1: 0x122, Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}}
+	iidIDataObject      = syscall.GUID{Data1: 0x10e, Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}}
+	clsidDragDropHelper = syscall.GUID{Data1: 0x4657278a, Data2: 0x411b, Data3: 0x11d2, Data4: [8]byte{0x83, 0x9a, 0, 0xc0, 0x4f, 0xd9, 0x18, 0xd0}}
+	iidDropTargetHelper = syscall.GUID{Data1: 0x4657278b, Data2: 0x411b, Data3: 0x11d2, Data4: [8]byte{0x83, 0x9a, 0, 0xc0, 0x4f, 0xd9, 0x18, 0xd0}}
+)
+
+type FormatEtc struct {
+	_      structs.HostLayout
+	Format uint16
+	Device unsafe.Pointer
+	Aspect uint32
+	Index  int32
+	Tymed  uint32
+}
+
+type StgMedium struct {
+	_             structs.HostLayout
+	Tymed         uint32
+	Handle        syscall.Handle
+	UnkForRelease uintptr
+}
+
+type dataObjectVtbl struct {
+	_                                  structs.HostLayout
+	QueryInterface, AddRef, Release    uintptr
+	GetData, GetDataHere, QueryGetData uintptr
+	GetCanonicalFormatEtc, SetData     uintptr
+	EnumFormatEtc                      uintptr
+	DAdvise, DUnadvise, EnumDAdvise    uintptr
+}
+
+type DataObject struct {
+	_    structs.HostLayout
+	vtbl *dataObjectVtbl
+}
+
+type enumFormatEtcVtbl struct {
+	_                               structs.HostLayout
+	QueryInterface, AddRef, Release uintptr
+	Next, Skip, Reset, Clone        uintptr
+}
+
+type enumFormatEtc struct {
+	_    structs.HostLayout
+	vtbl *enumFormatEtcVtbl
+}
+
+type dropTargetVtbl struct {
+	_                                    structs.HostLayout
+	QueryInterface, AddRef, Release      uintptr
+	DragEnter, DragOver, DragLeave, Drop uintptr
+}
+
+type DropTargetHandler interface {
+	DragEnter(data *DataObject, pt Point, effect *uint32) uintptr
+	DragOver(pt Point, effect *uint32) uintptr
+	DragLeave() uintptr
+	Drop(data *DataObject, pt Point, effect *uint32) uintptr
+}
+
+type dropTargetHelperVtbl struct {
+	_                                          structs.HostLayout
+	QueryInterface, AddRef, Release            uintptr
+	DragEnter, DragLeave, DragOver, Drop, Show uintptr
+}
+
+type dropTargetHelper struct {
+	_    structs.HostLayout
+	vtbl *dropTargetHelperVtbl
 }
 
 type WndClassEx struct {
@@ -387,7 +463,6 @@ const (
 	WM_NCPOINTERUPDATE       = 0x0241
 	WM_NCPOINTERDOWN         = 0x0242
 	WM_NCPOINTERUP           = 0x0243
-	WM_DROPFILES             = 0x0233
 	WM_PAINT                 = 0x000F
 	WM_POINTERCAPTURECHANGED = 0x024C
 	WM_POINTERDOWN           = 0x0246
@@ -440,10 +515,16 @@ const (
 
 	GHND = 0x0042
 
-	CF_UNICODETEXT = 13
-	IMAGE_BITMAP   = 0
-	IMAGE_ICON     = 1
-	IMAGE_CURSOR   = 2
+	CF_UNICODETEXT   = 13
+	CF_HDROP         = 15
+	DVASPECT_CONTENT = 1
+	TYMED_HGLOBAL    = 1
+	DROPEFFECT_COPY  = 1
+	DATADIR_GET      = 1
+
+	IMAGE_BITMAP = 0
+	IMAGE_ICON   = 1
+	IMAGE_CURSOR = 2
 
 	LR_CREATEDIBSECTION = 0x00002000
 	LR_DEFAULTCOLOR     = 0x00000000
@@ -460,6 +541,7 @@ var (
 	kernel32          = syscall.NewLazySystemDLL("kernel32.dll")
 	_GetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	_GlobalAlloc      = kernel32.NewProc("GlobalAlloc")
+	_GlobalReAlloc    = kernel32.NewProc("GlobalReAlloc")
 	_GlobalFree       = kernel32.NewProc("GlobalFree")
 	_GlobalLock       = kernel32.NewProc("GlobalLock")
 	_GlobalUnlock     = kernel32.NewProc("GlobalUnlock")
@@ -502,6 +584,7 @@ var (
 	_PostQuitMessage              = user32.NewProc("PostQuitMessage")
 	_RegisterClassExW             = user32.NewProc("RegisterClassExW")
 	_RegisterClipboardFormat      = user32.NewProc("RegisterClipboardFormatW")
+	_GetClipboardFormatName       = user32.NewProc("GetClipboardFormatNameW")
 	_RegisterTouchWindow          = user32.NewProc("RegisterTouchWindow")
 	_ReleaseDC                    = user32.NewProc("ReleaseDC")
 	_ScreenToClient               = user32.NewProc("ScreenToClient")
@@ -541,24 +624,404 @@ var (
 	dwmapi                        = syscall.NewLazySystemDLL("dwmapi")
 	_DwmExtendFrameIntoClientArea = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
 
-	shell32          = syscall.NewLazySystemDLL("shell32")
-	_DragAcceptFiles = shell32.NewProc("DragAcceptFiles")
-	_DragQueryFileW  = shell32.NewProc("DragQueryFileW")
-	_DragQueryPoint  = shell32.NewProc("DragQueryPoint")
-	_DragFinish      = shell32.NewProc("DragFinish")
+	shell32                = syscall.NewLazySystemDLL("shell32")
+	_DragQueryFileW        = shell32.NewProc("DragQueryFileW")
+	_SHCreateStdEnumFmtEtc = shell32.NewProc("SHCreateStdEnumFmtEtc")
+	_SHDoDragDrop          = shell32.NewProc("SHDoDragDrop")
+	_GlobalSize            = kernel32.NewProc("GlobalSize")
+
+	ole32             = syscall.NewLazySystemDLL("ole32")
+	_OleInitialize    = ole32.NewProc("OleInitialize")
+	_OleUninitialize  = ole32.NewProc("OleUninitialize")
+	_RegisterDragDrop = ole32.NewProc("RegisterDragDrop")
+	_RevokeDragDrop   = ole32.NewProc("RevokeDragDrop")
+	_ReleaseStgMedium = ole32.NewProc("ReleaseStgMedium")
+	_CoCreateInstance = ole32.NewProc("CoCreateInstance")
 )
+
+func OleInitialize() error {
+	r, _, _ := _OleInitialize.Call(0)
+	if int32(r) < 0 {
+		return fmt.Errorf("OleInitialize: %#x", uint32(r))
+	}
+	return nil
+}
+
+func OleUninitialize() {
+	_OleUninitialize.Call()
+}
+
+func registerDragDrop(hwnd syscall.Handle, target unsafe.Pointer) error {
+	r, _, _ := _RegisterDragDrop.Call(uintptr(hwnd), uintptr(target))
+	if int32(r) < 0 {
+		return fmt.Errorf("RegisterDragDrop: %#x", uint32(r))
+	}
+	return nil
+}
+
+func RevokeDragDrop(hwnd syscall.Handle) error {
+	r, _, _ := _RevokeDragDrop.Call(uintptr(hwnd))
+	if int32(r) < 0 {
+		return fmt.Errorf("RevokeDragDrop: %#x", uint32(r))
+	}
+	return nil
+}
+
+func newDropTargetHelper() *dropTargetHelper {
+	var helper *dropTargetHelper
+	r, _, _ := _CoCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidDragDropHelper)),
+		0,
+		1,
+		uintptr(unsafe.Pointer(&iidDropTargetHelper)),
+		uintptr(unsafe.Pointer(&helper)),
+	)
+	if int32(r) < 0 {
+		return nil
+	}
+	return helper
+}
+
+func (h *dropTargetHelper) dragEnter(hwnd syscall.Handle, data *DataObject, pt *Point, effect uint32) {
+	callCOM(h.vtbl.DragEnter, uintptr(unsafe.Pointer(h)), uintptr(hwnd), uintptr(unsafe.Pointer(data)), uintptr(unsafe.Pointer(pt)), uintptr(effect))
+}
+
+func (h *dropTargetHelper) dragOver(pt *Point, effect uint32) {
+	callCOM(h.vtbl.DragOver, uintptr(unsafe.Pointer(h)), uintptr(unsafe.Pointer(pt)), uintptr(effect))
+}
+
+func (h *dropTargetHelper) dragLeave() {
+	callCOM(h.vtbl.DragLeave, uintptr(unsafe.Pointer(h)))
+}
+
+func (h *dropTargetHelper) drop(data *DataObject, pt *Point, effect uint32) {
+	callCOM(h.vtbl.Drop, uintptr(unsafe.Pointer(h)), uintptr(unsafe.Pointer(data)), uintptr(unsafe.Pointer(pt)), uintptr(effect))
+}
+
+func (h *dropTargetHelper) release() {
+	callCOM(h.vtbl.Release, uintptr(unsafe.Pointer(h)))
+}
+
+func ReleaseStgMedium(medium *StgMedium) {
+	_ReleaseStgMedium.Call(uintptr(unsafe.Pointer(medium)))
+}
+
+//go:uintptrescapes
+func callCOM(method uintptr, args ...uintptr) int32 {
+	result, _, _ := stdsyscall.SyscallN(method, args...)
+	return int32(result)
+}
+
+func (d *DataObject) QueryGetData(format *FormatEtc) bool {
+	return callCOM(d.vtbl.QueryGetData, uintptr(unsafe.Pointer(d)), uintptr(unsafe.Pointer(format))) == 0
+}
+
+func (d *DataObject) Formats() []uint16 {
+	var enum *enumFormatEtc
+	if callCOM(d.vtbl.EnumFormatEtc, uintptr(unsafe.Pointer(d)), DATADIR_GET, uintptr(unsafe.Pointer(&enum))) != 0 || enum == nil {
+		return nil
+	}
+	defer callCOM(enum.vtbl.Release, uintptr(unsafe.Pointer(enum)))
+	var formats []uint16
+	var format FormatEtc
+	for callCOM(enum.vtbl.Next, uintptr(unsafe.Pointer(enum)), 1, uintptr(unsafe.Pointer(&format)), 0) == 0 {
+		if format.Device != nil {
+			syscall.CoTaskMemFree(format.Device)
+			format.Device = nil
+		}
+		formats = append(formats, format.Format)
+	}
+	return formats
+}
+
+func (d *DataObject) GetData(format *FormatEtc) (StgMedium, error) {
+	var medium StgMedium
+	result := callCOM(d.vtbl.GetData, uintptr(unsafe.Pointer(d)), uintptr(unsafe.Pointer(format)), uintptr(unsafe.Pointer(&medium)))
+	if result < 0 {
+		return medium, fmt.Errorf("IDataObject.GetData: %#x", uint32(result))
+	}
+	return medium, nil
+}
+
+type comHandle uintptr
+
+// OLE retains the address of this Go allocation, so it and its vtable stay
+// pinned until the last Release. The handle keeps other Go pointers out of
+// the object itself.
+type comObject struct {
+	_      structs.HostLayout
+	vtbl   unsafe.Pointer
+	handle comHandle
+	refs   int32
+}
+
+type comEntry struct {
+	value  any
+	pin    runtime.Pinner
+	onFree func()
+}
+
+var comHandles struct {
+	mu      sync.Mutex
+	next    comHandle
+	entries map[comHandle]*comEntry
+}
+
+func newCOMObject(vtbl unsafe.Pointer, value any, onFree func()) (*comObject, func() uintptr) {
+	comHandles.mu.Lock()
+	defer comHandles.mu.Unlock()
+	if comHandles.entries == nil {
+		comHandles.entries = make(map[comHandle]*comEntry)
+	}
+	comHandles.next++
+	handle := comHandles.next
+	obj := &comObject{vtbl: vtbl, handle: handle, refs: 1}
+	entry := &comEntry{
+		value:  value,
+		onFree: onFree,
+	}
+	entry.pin.Pin(obj)
+	entry.pin.Pin(vtbl)
+	comHandles.entries[handle] = entry
+	return obj, obj.release
+}
+
+func (obj *comObject) entry() *comEntry {
+	comHandles.mu.Lock()
+	defer comHandles.mu.Unlock()
+	return comHandles.entries[obj.handle]
+}
+
+func (obj *comObject) addRef() uintptr {
+	comHandles.mu.Lock()
+	defer comHandles.mu.Unlock()
+	obj.refs++
+	return uintptr(obj.refs)
+}
+
+func (obj *comObject) release() uintptr {
+	var onFree func()
+	comHandles.mu.Lock()
+	obj.refs--
+	refs := obj.refs
+	if refs == 0 {
+		entry := comHandles.entries[obj.handle]
+		delete(comHandles.entries, obj.handle)
+		entry.pin.Unpin()
+		onFree = entry.onFree
+	}
+	comHandles.mu.Unlock()
+	if onFree != nil {
+		onFree()
+	}
+	return uintptr(refs)
+}
+
+func queryCOMInterface(obj *comObject, iid *syscall.GUID, out **comObject, want syscall.GUID) uintptr {
+	if out == nil {
+		return uintptr(syscall.E_POINTER)
+	}
+	*out = nil
+	if *iid != iidIUnknown && *iid != want {
+		return uintptr(syscall.E_NOINTERFACE)
+	}
+	*out = obj
+	obj.addRef()
+	return 0
+}
+
+var (
+	dragDataOnce     sync.Once
+	dragDataVtblInst dataObjectVtbl
+)
+
+func dragDataVtblAddr() unsafe.Pointer {
+	dragDataOnce.Do(func() {
+		check := func(obj *comObject, requested *FormatEtc) uintptr {
+			if requested == nil {
+				return uintptr(syscall.E_POINTER)
+			}
+			d := obj.entry().value.(*DragData)
+			for _, format := range d.formats {
+				if format.Format == requested.Format && requested.Device == nil && format.Index == requested.Index && format.Aspect == requested.Aspect && format.Tymed&requested.Tymed != 0 {
+					return 0
+				}
+			}
+			return uintptr(syscall.DV_E_FORMATETC)
+		}
+		get := func(obj *comObject, format *FormatEtc, medium *StgMedium) uintptr {
+			if medium == nil {
+				return uintptr(syscall.E_POINTER)
+			}
+			*medium = StgMedium{}
+			if result := check(obj, format); result != 0 {
+				return result
+			}
+			mem := obj.entry().value.(*DragData).render(format.Format)
+			if mem == 0 {
+				return uintptr(syscall.DV_E_FORMATETC)
+			}
+			*medium = StgMedium{Tymed: TYMED_HGLOBAL, Handle: mem}
+			return 0
+		}
+		enum := func(obj *comObject, direction uintptr, out *uintptr) uintptr {
+			if out == nil {
+				return uintptr(syscall.E_POINTER)
+			}
+			*out = 0
+			if direction != DATADIR_GET {
+				return uintptr(syscall.E_NOTIMPL)
+			}
+			d := obj.entry().value.(*DragData)
+			result, _, _ := _SHCreateStdEnumFmtEtc.Call(uintptr(len(d.formats)), uintptr(unsafe.Pointer(unsafe.SliceData(d.formats))), uintptr(unsafe.Pointer(out)))
+			return result
+		}
+		unsupported := func(uintptr, uintptr, uintptr) uintptr { return uintptr(syscall.E_NOTIMPL) }
+		dragDataVtblInst = dataObjectVtbl{
+			QueryInterface: syscall.NewCallback(func(obj *comObject, iid *syscall.GUID, out **comObject) uintptr {
+				return queryCOMInterface(obj, iid, out, iidIDataObject)
+			}),
+			AddRef:                syscall.NewCallback((*comObject).addRef),
+			Release:               syscall.NewCallback((*comObject).release),
+			GetData:               syscall.NewCallback(get),
+			GetDataHere:           syscall.NewCallback(unsupported),
+			QueryGetData:          syscall.NewCallback(check),
+			GetCanonicalFormatEtc: syscall.NewCallback(unsupported),
+			SetData: syscall.NewCallback(func(uintptr, uintptr, uintptr, uintptr) uintptr {
+				return uintptr(syscall.E_NOTIMPL)
+			}),
+			EnumFormatEtc: syscall.NewCallback(enum),
+			DAdvise: syscall.NewCallback(func(uintptr, uintptr, uintptr, uintptr, uintptr) uintptr {
+				return uintptr(syscall.OLE_E_ADVISENOTSUPPORTED)
+			}),
+			DUnadvise: syscall.NewCallback(func(uintptr, uintptr) uintptr {
+				return uintptr(syscall.OLE_E_ADVISENOTSUPPORTED)
+			}),
+			EnumDAdvise: syscall.NewCallback(func(uintptr, uintptr) uintptr {
+				return uintptr(syscall.OLE_E_ADVISENOTSUPPORTED)
+			}),
+		}
+	})
+	return unsafe.Pointer(&dragDataVtblInst)
+}
+
+type DragData struct {
+	formats []FormatEtc
+	render  func(format uint16) syscall.Handle
+}
+
+func NewDragData(formats []FormatEtc, render func(format uint16) syscall.Handle) *DragData {
+	return &DragData{formats: formats, render: render}
+}
+
+func (d *DragData) DataObject() (*DataObject, func() uintptr) {
+	dataObj, release := newCOMObject(dragDataVtblAddr(), d, nil)
+	return (*DataObject)(unsafe.Pointer(dataObj)), release
+}
+
+func (d *DragData) SHDoDragDrop(hwnd syscall.Handle) {
+	dataObj, release := d.DataObject()
+	defer release()
+	var effect uint32
+	_SHDoDragDrop.Call(uintptr(hwnd), uintptr(unsafe.Pointer(dataObj)), 0, DROPEFFECT_COPY, uintptr(unsafe.Pointer(&effect)))
+}
+
+type dropTargetWithHelper struct {
+	hwnd    syscall.Handle
+	helper  *dropTargetHelper
+	handler DropTargetHandler
+}
+
+var (
+	dropTargetOnce     sync.Once
+	dropTargetVtblInst dropTargetVtbl
+)
+
+func dropTargetVtblAddr() unsafe.Pointer {
+	dropTargetOnce.Do(func() {
+		var dragEnter, dragOver, drop uintptr
+		if unsafe.Sizeof(uintptr(0)) == 8 {
+			dragEnter = syscall.NewCallback(func(obj *comObject, data *DataObject, keys uintptr, p Point, effect *uint32) uintptr {
+				return obj.entry().value.(DropTargetHandler).DragEnter(data, p, effect)
+			})
+			dragOver = syscall.NewCallback(func(obj *comObject, keys uintptr, p Point, effect *uint32) uintptr {
+				return obj.entry().value.(DropTargetHandler).DragOver(p, effect)
+			})
+			drop = syscall.NewCallback(func(obj *comObject, data *DataObject, keys uintptr, p Point, effect *uint32) uintptr {
+				return obj.entry().value.(DropTargetHandler).Drop(data, p, effect)
+			})
+		} else {
+			// On 64-bit Windows, an 8-byte POINTL is packed into one argument slot,
+			// whereas 32-bit Windows passes it as two 32-bit stack words.
+			// syscall.NewCallback on 32-bit also rejects arguments wider than uintptr.
+			dragEnter = syscall.NewCallback(func(obj *comObject, data *DataObject, keys uintptr, x, y int32, effect *uint32) uintptr {
+				return obj.entry().value.(DropTargetHandler).DragEnter(data, Point{X: x, Y: y}, effect)
+			})
+			dragOver = syscall.NewCallback(func(obj *comObject, keys uintptr, x, y int32, effect *uint32) uintptr {
+				return obj.entry().value.(DropTargetHandler).DragOver(Point{X: x, Y: y}, effect)
+			})
+			drop = syscall.NewCallback(func(obj *comObject, data *DataObject, keys uintptr, x, y int32, effect *uint32) uintptr {
+				return obj.entry().value.(DropTargetHandler).Drop(data, Point{X: x, Y: y}, effect)
+			})
+		}
+		dropTargetVtblInst = dropTargetVtbl{
+			QueryInterface: syscall.NewCallback(func(obj *comObject, iid *syscall.GUID, out **comObject) uintptr {
+				return queryCOMInterface(obj, iid, out, iidIDropTarget)
+			}),
+			AddRef:    syscall.NewCallback((*comObject).addRef),
+			Release:   syscall.NewCallback((*comObject).release),
+			DragEnter: dragEnter,
+			DragOver:  dragOver,
+			DragLeave: syscall.NewCallback(func(obj *comObject) uintptr {
+				return obj.entry().value.(DropTargetHandler).DragLeave()
+			}),
+			Drop: drop,
+		}
+	})
+	return unsafe.Pointer(&dropTargetVtblInst)
+}
+
+func (target *dropTargetWithHelper) DragEnter(data *DataObject, pt Point, effect *uint32) uintptr {
+	res := target.handler.DragEnter(data, pt, effect)
+	target.helper.dragEnter(target.hwnd, data, &pt, *effect)
+	return res
+}
+
+func (target *dropTargetWithHelper) DragOver(pt Point, effect *uint32) uintptr {
+	res := target.handler.DragOver(pt, effect)
+	target.helper.dragOver(&pt, *effect)
+	return res
+}
+
+func (target *dropTargetWithHelper) DragLeave() uintptr {
+	target.helper.dragLeave()
+	return target.handler.DragLeave()
+}
+
+func (target *dropTargetWithHelper) Drop(data *DataObject, pt Point, effect *uint32) uintptr {
+	res := target.handler.Drop(data, pt, effect)
+	target.helper.drop(data, &pt, *effect)
+	return res
+}
+
+func RegisterDropTarget(hwnd syscall.Handle, target DropTargetHandler) error {
+	var onFree func()
+	if helper := newDropTargetHelper(); helper != nil {
+		target = &dropTargetWithHelper{hwnd: hwnd, helper: helper, handler: target}
+		onFree = helper.release
+	}
+	obj, release := newCOMObject(dropTargetVtblAddr(), target, onFree)
+	defer release()
+	return registerDragDrop(hwnd, unsafe.Pointer(obj))
+}
+
+func GlobalSize(handle syscall.Handle) uintptr {
+	size, _, _ := _GlobalSize.Call(uintptr(handle))
+	return size
+}
 
 func AdjustWindowRectExForDpi(r *Rect, dwStyle uint32, bMenu int, dwExStyle uint32, dpi int) {
 	_AdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(r)), uintptr(dwStyle), uintptr(bMenu), uintptr(dwExStyle), uintptr(dpi))
-}
-
-// DragAcceptFiles enables or disables file drops for a window.
-func DragAcceptFiles(hwnd syscall.Handle, accept bool) {
-	var enabled uintptr
-	if accept {
-		enabled = 1
-	}
-	_DragAcceptFiles.Call(uintptr(hwnd), enabled)
 }
 
 func DragQueryFile(hDrop syscall.Handle, index uint32, buf []uint16) uint32 {
@@ -569,17 +1032,6 @@ func DragQueryFile(hDrop syscall.Handle, index uint32, buf []uint16) uint32 {
 		uintptr(len(buf)),
 	)
 	return uint32(r)
-}
-
-// DragQueryPoint reports the drop position and whether it is in the client area.
-func DragQueryPoint(hDrop syscall.Handle) (Point, bool) {
-	var point Point
-	r, _, _ := _DragQueryPoint.Call(uintptr(hDrop), uintptr(unsafe.Pointer(&point)))
-	return point, r != 0
-}
-
-func DragFinish(hDrop syscall.Handle) {
-	_DragFinish.Call(uintptr(hDrop))
 }
 
 func CallMsgFilter(m *Msg, nCode uintptr) bool {
@@ -902,6 +1354,14 @@ func GlobalFree(h syscall.Handle) {
 	_GlobalFree.Call(uintptr(h))
 }
 
+func GlobalReAlloc(handle syscall.Handle, size int) (syscall.Handle, error) {
+	result, _, err := _GlobalReAlloc.Call(uintptr(handle), uintptr(size), GHND)
+	if result == 0 {
+		return 0, fmt.Errorf("GlobalReAlloc: %w", err)
+	}
+	return syscall.Handle(result), nil
+}
+
 func GlobalLock(h syscall.Handle) (unsafe.Pointer, error) {
 	r, _, err := _GlobalLock.Call(uintptr(h))
 	if r == 0 {
@@ -991,6 +1451,12 @@ func RegisterClassEx(cls *WndClassEx) (uint16, error) {
 		return 0, fmt.Errorf("RegisterClassExW failed: %v", err)
 	}
 	return uint16(a), nil
+}
+
+func GetClipboardFormatName(format uint16) string {
+	var name [256]uint16
+	length, _, _ := _GetClipboardFormatName.Call(uintptr(format), uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)))
+	return syscall.UTF16ToString(name[:length])
 }
 
 func RegisterClipboardFormat(name string) (uint32, error) {
