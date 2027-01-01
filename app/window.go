@@ -707,6 +707,7 @@ func (w *Window) processEvent(e event.Event) bool {
 		w.hasNextFrame = false
 		e2.Frame = w.driver.Frame
 		e2.Source = w.queue.Source()
+		e2.Invalidate = w.Invalidate
 		// Prepare the decorations and update the frame insets.
 		viewport := image.Rectangle{
 			Min: image.Point{
