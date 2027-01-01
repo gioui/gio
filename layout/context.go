@@ -32,6 +32,10 @@ type Context struct {
 	// It is not for use by widgets.
 	Values map[string]any
 
+	// Invalidate schedules a new frame. It is safe for concurrent use
+	// from another goroutine, for example after an asynchronous transfer completes.
+	Invalidate func()
+
 	input.Source
 	*op.Ops
 }

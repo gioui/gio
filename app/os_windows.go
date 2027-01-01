@@ -3,16 +3,22 @@
 package app
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"gioui.org/io/transfer"
 	syscall "golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"image"
 	"io"
+	"maps"
 	"math"
+	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,16 +28,21 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	textunicode "golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
+
 	"gioui.org/app/internal/windows"
 	"gioui.org/op"
 	"gioui.org/unit"
-	gowindows "golang.org/x/sys/windows"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
+	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
+	"gioui.org/io/transfer"
 )
 
 type Win32ViewEvent struct {
@@ -42,6 +53,12 @@ type window struct {
 	hwnd syscall.Handle
 	hdc  syscall.Handle
 	w    *callbacks
+	dnd  struct {
+		registered bool
+		types      []string
+		offered    []string
+		dragging   bool
+	}
 
 	// cursorIn tracks whether the cursor was inside the window according
 	// to the most recent WM_SETCURSOR.
@@ -54,11 +71,16 @@ type window struct {
 	// the WM_CHAR with its second half arrives.
 	highSurrogate rune
 
-	// Clipboard work waiting for another program to close the clipboard.
+	// Clipboard work waiting for another program to close the clipboard,
+	// plus delayed-rendering ownership state.
 	clipboard struct {
-		read  bool
-		write *clipboardContent
-		tries int
+		read         bool
+		write        *clipboard.WriteCmd
+		owner        event.Tag
+		formats      map[uint32]string
+		tries        int
+		mu           sync.Mutex
+		pendingReads []clipboardReadReq
 	}
 
 	borderSize image.Point
@@ -68,7 +90,10 @@ type window struct {
 	loop      *eventLoop
 }
 
-const _WM_WAKEUP = windows.WM_USER + iota
+const (
+	_WM_WAKEUP = windows.WM_USER + iota
+	_WM_CLIPBOARD_READ
+)
 
 // UTF-16 surrogate ranges, from unicode/utf16.
 const (
@@ -127,6 +152,10 @@ func newWindow(win *callbacks, options []Option) {
 		}
 		w.loop = newEventLoop(w.w, w.wakeup)
 		w.w.SetDriver(w)
+		// Without OLE, file drops are unavailable but the window works.
+		if windows.OleInitialize() == nil {
+			defer windows.OleUninitialize()
+		}
 		err := w.init()
 		done <- struct{}{}
 		if err != nil {
@@ -350,9 +379,10 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 
 		w.pointerUpdate(pi, pid, pointerKind(msg, pi), lParam)
 	case windows.WM_CANCELMODE:
-		w.ProcessEvent(pointer.Event{
-			Kind: pointer.Cancel,
-		})
+		// SHDoDragDrop sends WM_CANCELMODE when taking capture; ignore it so the drag continues.
+		if !w.dnd.dragging {
+			w.ProcessEvent(pointer.Event{Kind: pointer.Cancel})
+		}
 	case windows.WM_SETFOCUS:
 		w.config.Focused = true
 		w.ProcessEvent(ConfigEvent{Config: w.config})
@@ -379,16 +409,27 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 	case windows.WM_POINTERHWHEEL:
 		w.scrollEvent(wParam, lParam, true, getModifiers())
 	case windows.WM_DESTROY:
+		w.SetDropTypes(nil)
+		w.clipboard.owner = nil
+		w.clipboard.formats = nil
+		w.clipboard.mu.Lock()
+		pendingReads := w.clipboard.pendingReads
+		w.clipboard.pendingReads = nil
+		w.hwnd = 0
+		w.clipboard.mu.Unlock()
+		closeErr := errors.New("app: window closed")
+		for _, req := range pendingReads {
+			req.drop.deliver(nil, closeErr)
+		}
 		w.ProcessEvent(Win32ViewEvent{})
 		w.ProcessEvent(DestroyEvent{})
 		w.w = nil
 		if w.hdc != 0 {
 			// ReleaseDC has no effect on this window's CS_OWNDC device context.
-			windows.ReleaseDC(w.hwnd, w.hdc)
+			windows.ReleaseDC(hwnd, w.hdc)
 			w.hdc = 0
 		}
 		// The system destroys the HWND for us.
-		w.hwnd = 0
 		windows.PostQuitMessage(0)
 		return 0
 	case windows.WM_NCCALCSIZE:
@@ -415,17 +456,6 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 			return 0
 		}
 		szp.Rgrc[0] = mi.WorkArea
-		return 0
-	case windows.WM_DROPFILES:
-		hDrop := syscall.Handle(wParam)
-		defer windows.DragFinish(hDrop)
-		point, client := windows.DragQueryPoint(hDrop)
-		if !client {
-			return 0
-		}
-		if paths := dragQueryFiles(hDrop); len(paths) > 0 {
-			w.ProcessEvent(fileDropEvent(f32.Pt(float32(point.X), float32(point.Y)), paths))
-		}
 		return 0
 	case windows.WM_PAINT:
 		w.draw(true)
@@ -465,12 +495,30 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 	case _WM_WAKEUP:
 		w.loop.Wakeup()
 		w.loop.FlushEvents()
+	case _WM_CLIPBOARD_READ:
+		w.flushClipboard()
+		return 0
 	case windows.WM_TIMER:
 		if wParam == clipboardTimer {
 			windows.KillTimer(w.hwnd, clipboardTimer)
 			w.flushClipboard()
 			return 0
 		}
+	case windows.WM_RENDERFORMAT:
+		w.renderClipboardFormat(uint32(wParam))
+		return 0
+	case windows.WM_RENDERALLFORMATS:
+		w.renderAllClipboardFormats()
+		return 0
+	case windows.WM_DESTROYCLIPBOARD:
+		if w.clipboard.owner != nil {
+			w.clipboard.owner = nil
+			w.clipboard.formats = nil
+			if w.clipboard.write == nil && w.w != nil {
+				w.w.ClipboardEnded()
+			}
+		}
+		return 0
 	case windows.WM_IME_STARTCOMPOSITION:
 		imc := windows.ImmGetContext(w.hwnd)
 		if imc == 0 {
@@ -583,6 +631,459 @@ func dragQueryFiles(hDrop syscall.Handle) []string {
 		}
 	}
 	return paths
+}
+
+func (w *window) SetDropTypes(types []string) {
+	w.dnd.types = types
+	if slices.Contains(w.dnd.offered, dragUTF8Text) {
+		count := len(w.dnd.offered)
+		for _, mime := range types {
+			if strings.EqualFold(mime, dragUTF8Text) && !slices.Contains(w.dnd.offered, mime) {
+				w.dnd.offered = append(w.dnd.offered, mime)
+			}
+		}
+		if count != len(w.dnd.offered) {
+			if callbacks := w.w; callbacks != nil && len(callbacks.w.drag.Types) != 0 {
+				callbacks.UpdateDrag(w.dnd.offered, callbacks.w.drag.Position)
+			}
+		}
+	}
+	enabled := len(types) != 0
+	if enabled == w.dnd.registered {
+		return
+	}
+	if !enabled {
+		windows.RevokeDragDrop(w.hwnd)
+		w.dnd.registered = false
+		return
+	}
+	if err := windows.RegisterDropTarget(w.hwnd, w); err != nil {
+		return
+	}
+	w.dnd.registered = true
+}
+
+const (
+	dragFormatPrefix = "Gio MIME: "
+	dragUTF8Text     = "text/plain;charset=utf-8"
+)
+
+func dragFormats(mime string) []windows.FormatEtc {
+	if mime == "" {
+		return nil
+	}
+	fileDropFormat := windows.FormatEtc{
+		Format: windows.CF_HDROP,
+		Aspect: windows.DVASPECT_CONTENT,
+		Index:  -1,
+		Tymed:  windows.TYMED_HGLOBAL,
+	}
+	var formats []windows.FormatEtc
+	if mime == fileDropType {
+		formats = append(formats, fileDropFormat)
+	}
+	format := fileDropFormat
+	if mime == "text/plain" || strings.EqualFold(mime, dragUTF8Text) {
+		format.Format = windows.CF_UNICODETEXT
+		formats = append(formats, format)
+	}
+	if id, err := windows.RegisterClipboardFormat(dragFormatPrefix + mime); err == nil {
+		format.Format = uint16(id)
+		formats = append(formats, format)
+	}
+	return formats
+}
+
+func readOLEDrop(obj *windows.DataObject, mime string) (io.ReadCloser, error) {
+	var firstErr error
+	for _, format := range dragFormats(mime) {
+		reader, err := readDragMedium(obj, format)
+		if err == nil {
+			return reader, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("app: invalid drag format %q", mime)
+	}
+	return nil, firstErr
+}
+
+func readDragMedium(obj *windows.DataObject, format windows.FormatEtc) (io.ReadCloser, error) {
+	medium, err := obj.GetData(&format)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.ReleaseStgMedium(&medium)
+	if medium.Tymed != windows.TYMED_HGLOBAL || medium.Handle == 0 {
+		return nil, errors.New("app: invalid drag medium")
+	}
+	return readTransferData(medium.Handle, format.Format)
+}
+
+func readTransferData(handle syscall.Handle, format uint16) (io.ReadCloser, error) {
+	if format == windows.CF_HDROP {
+		paths := dragQueryFiles(handle)
+		if len(paths) != 0 {
+			return fileDropReader(paths), nil
+		}
+		return nil, errors.New("app: no files in transfer")
+	}
+	si := int(windows.GlobalSize(handle))
+	if si < 0 {
+		return nil, errors.New("app: transfer buffer too large")
+	}
+	mem, err := windows.GlobalLock(handle)
+	if err != nil {
+		return nil, err
+	}
+	// ReleaseStgMedium may call an apartment-bound IUnknown, so copy the data
+	// and release the medium on the window thread.
+	buf := slices.Clone(unsafe.Slice((*byte)(mem), si))
+	windows.GlobalUnlock(handle)
+	if format == windows.CF_UNICODETEXT {
+		for i := 0; i+1 < len(buf); i += 2 {
+			if buf[i] == 0 && buf[i+1] == 0 {
+				buf = buf[:i]
+				break
+			}
+		}
+		if len(buf)%2 != 0 {
+			buf = buf[:len(buf)-1]
+		}
+	} else {
+		if len(buf) < 8 || binary.LittleEndian.Uint64(buf) > uint64(len(buf)-8) {
+			return nil, errors.New("app: invalid transfer buffer length")
+		}
+		buf = buf[8 : 8+binary.LittleEndian.Uint64(buf)]
+	}
+	var reader io.Reader = bytes.NewReader(buf)
+	if format == windows.CF_UNICODETEXT {
+		reader = dragUTF16.NewDecoder().Reader(reader)
+	}
+	return io.NopCloser(reader), nil
+}
+
+func (w *window) requestTransferData(tag event.Tag, format uint16, mime string) syscall.Handle {
+	callbacks := w.w
+	if callbacks == nil || w.loop.delivering {
+		return 0
+	}
+	var writer *winDragWriter
+	done := false
+	callbacks.ProcessEvent(input.TransferRequestEvent{
+		Target: tag,
+		Type:   mime,
+		Open: func() io.WriteCloser {
+			writer = newWinDragWriter(format)
+			done = true
+			return writer
+		},
+		Discard: func() { done = true },
+	})
+	for !done {
+		w.loop.drawTransferFrame()
+	}
+	if writer == nil {
+		return 0
+	}
+	<-writer.done
+	return writer.buffer.handle
+}
+
+func (w *window) runDrag(tag event.Tag, types []string) {
+	var formats []windows.FormatEtc
+	mimes := make(map[uint16]string)
+	for _, mime := range types {
+		for _, format := range dragFormats(mime) {
+			if _, exists := mimes[format.Format]; !exists {
+				formats = append(formats, format)
+				mimes[format.Format] = mime
+			}
+		}
+	}
+	obj := windows.NewDragData(formats, func(format uint16) syscall.Handle {
+		return w.requestTransferData(tag, format, mimes[format])
+	})
+	obj.SHDoDragDrop(w.hwnd)
+}
+
+var dragUTF16 = textunicode.UTF16(textunicode.LittleEndian, textunicode.IgnoreBOM)
+
+type winDragWriter struct {
+	format uint16
+	buffer memBuffer
+	text   io.WriteCloser
+	uris   bytes.Buffer
+	done   chan struct{}
+	closed bool
+	err    error
+}
+
+func newWinDragWriter(format uint16) *winDragWriter {
+	w := &winDragWriter{
+		format: format,
+		done:   make(chan struct{}),
+	}
+	switch format {
+	case windows.CF_UNICODETEXT:
+		w.text = transform.NewWriter(&w.buffer, dragUTF16.NewEncoder())
+	case windows.CF_HDROP:
+	default:
+		w.buffer.len = 8
+	}
+	return w
+}
+
+func (w *winDragWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if w.err != nil {
+		return 0, w.err
+	}
+	var written int
+	switch w.format {
+	case windows.CF_HDROP:
+		written, w.err = w.uris.Write(p)
+	case windows.CF_UNICODETEXT:
+		written, w.err = w.text.Write(p)
+	default:
+		written, w.err = w.buffer.Write(p)
+	}
+	return written, w.err
+}
+
+func (w *winDragWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	if w.err == nil {
+		switch w.format {
+		case windows.CF_HDROP:
+			w.err = writeDragFiles(&w.buffer, &w.uris)
+		case windows.CF_UNICODETEXT:
+			if err := w.text.Close(); err != nil {
+				w.err = err
+			} else {
+				_, w.err = w.buffer.Write([]byte{0, 0})
+			}
+		default:
+			_, w.err = w.buffer.WriteAt(binary.LittleEndian.AppendUint64(nil, uint64(w.buffer.len-8)), 0)
+		}
+	}
+	if w.err != nil && w.buffer.handle != 0 {
+		windows.GlobalFree(w.buffer.handle)
+		w.buffer = memBuffer{}
+	}
+	close(w.done)
+	return w.err
+}
+
+type memBuffer struct {
+	handle   syscall.Handle
+	len, cap int
+}
+
+func (buffer *memBuffer) Write(data []byte) (int, error) {
+	n, err := buffer.WriteAt(data, int64(buffer.len))
+	buffer.len += n
+	return n, err
+}
+
+func (buffer *memBuffer) WriteAt(data []byte, off int64) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	if off < 0 || off > int64(math.MaxInt-len(data)) {
+		return 0, errors.New("drag data too large")
+	}
+	end := int(off) + len(data)
+	if end > buffer.cap {
+		size := max(end, buffer.cap*2)
+		var handle syscall.Handle
+		var err error
+		if buffer.handle == 0 {
+			handle, err = windows.GlobalAlloc(size)
+		} else {
+			handle, err = windows.GlobalReAlloc(buffer.handle, size)
+		}
+		if err != nil {
+			return 0, err
+		}
+		buffer.handle, buffer.cap = handle, size
+	}
+	mem, err := windows.GlobalLock(buffer.handle)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.GlobalUnlock(buffer.handle)
+	n := copy(unsafe.Slice((*byte)(mem), buffer.cap)[off:], data)
+	return n, nil
+}
+
+// writeDragFiles serializes file paths into the DROPFILES format expected by CF_HDROP.
+// The data begins with a 20-byte DROPFILES header (pFiles offset, pt, fNC, fWide)
+// followed by a double-null-terminated list of null-terminated UTF-16 file paths.
+func writeDragFiles(dst io.Writer, src io.Reader) error {
+	header := struct {
+		Files uint32
+		X, Y  int32
+		NC    uint32
+		Wide  uint32
+	}{
+		Files: 20,
+		Wide:  1,
+	}
+	if err := binary.Write(dst, binary.NativeEndian, header); err != nil {
+		return err
+	}
+	lines := bufio.NewReader(src)
+	var found bool
+	for {
+		line, err := lines.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if line == "" && err == io.EOF {
+			break
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		uri, err := url.Parse(line)
+		if err != nil || uri.Scheme != "file" {
+			return errors.New("invalid file URI")
+		}
+		path := uri.Path
+		if uri.Host != "" && !strings.EqualFold(uri.Host, "localhost") {
+			path = "//" + uri.Host + path
+		} else if len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+			path = path[1:]
+		}
+		path = filepath.FromSlash(path)
+		if !filepath.IsAbs(path) {
+			return errors.New("expected an absolute file path")
+		}
+		wide, err := syscall.UTF16FromString(path)
+		if err != nil {
+			return err
+		}
+		if err := binary.Write(dst, binary.NativeEndian, wide); err != nil {
+			return err
+		}
+		found = true
+	}
+	if !found {
+		return errors.New("empty file list")
+	}
+	_, err := dst.Write([]byte{0, 0})
+	return err
+}
+
+func (w *window) DragEnter(data *windows.DataObject, pt windows.Point, effect *uint32) uintptr {
+	w.dnd.offered = nil
+	types := slices.Clone(w.dnd.types)
+	for _, format := range data.Formats() {
+		switch format {
+		case windows.CF_HDROP:
+			types = append(types, fileDropType)
+		case windows.CF_UNICODETEXT:
+			types = append(types, "text/plain", dragUTF8Text)
+		default:
+			if mime, ok := strings.CutPrefix(windows.GetClipboardFormatName(format), dragFormatPrefix); ok {
+				types = append(types, mime)
+			}
+		}
+	}
+	for _, mime := range types {
+		if slices.Contains(w.dnd.offered, mime) {
+			continue
+		}
+		for _, format := range dragFormats(mime) {
+			if data.QueryGetData(&format) {
+				w.dnd.offered = append(w.dnd.offered, mime)
+				break
+			}
+		}
+	}
+	return w.DragOver(pt, effect)
+}
+
+func (w *window) DragOver(pt windows.Point, effect *uint32) uintptr {
+	w.updateDrag(w.clientPoint(pt), effect)
+	return 0
+}
+
+func (w *window) clientPoint(pt windows.Point) f32.Point {
+	windows.ScreenToClient(w.hwnd, &pt)
+	return f32.Pt(float32(pt.X), float32(pt.Y))
+}
+
+func (w *window) updateDrag(pos f32.Point, effect *uint32) {
+	offered := w.dnd.offered
+	if *effect&windows.DROPEFFECT_COPY == 0 {
+		offered = nil
+	}
+	callbacks := w.w
+	if callbacks.UpdateDrag(offered, pos) {
+		w.draw(false)
+	}
+	if callbacks.DragMime() != "" {
+		*effect = windows.DROPEFFECT_COPY
+	} else {
+		*effect = 0
+	}
+}
+
+func (w *window) DragLeave() uintptr {
+	w.dnd.offered = nil
+	if w.w.CancelDrag() {
+		w.draw(false)
+	}
+	return 0
+}
+
+func (w *window) Drop(data *windows.DataObject, pt windows.Point, effect *uint32) uintptr {
+	callbacks := w.w
+	if callbacks == nil {
+		*effect = 0
+		return 0
+	}
+	pos := w.clientPoint(pt)
+	if w.loop.delivering {
+		*effect = 0
+	} else {
+		w.updateDrag(pos, effect)
+	}
+	w.dnd.offered = nil
+	if *effect == 0 {
+		callbacks.CancelDrag()
+		return 0
+	}
+	drop := &dropReader{ready: make(chan io.ReadCloser, 1)}
+	var selected string
+	done := false
+	callbacks.ProcessEvent(input.TransferDropEvent{
+		Position: pos,
+		Open: func(mime string) io.ReadCloser {
+			selected = mime
+			done = true
+			return drop
+		},
+		Discard: func() { done = true },
+	})
+	for !done {
+		w.loop.drawTransferFrame()
+	}
+	if selected == "" || !drop.deliver(readOLEDrop(data, selected)) {
+		*effect = 0
+	}
+	return 0
 }
 
 // getModifiers reports the currently pressed modifier keys.
@@ -738,6 +1239,20 @@ func (w *window) pointerUpdate(pi windows.PointerInfo, pid pointer.ID, kind poin
 	np := windows.Point{X: int32(x), Y: int32(y)}
 	windows.ScreenToClient(w.hwnd, &np)
 	p := f32.Point{X: float32(np.X), Y: float32(np.Y)}
+	if src == pointer.Mouse && w.dnd.dragging {
+		return
+	}
+	if src == pointer.Mouse && kind == pointer.Move && getPointerButtons(pi) == pointer.ButtonPrimary {
+		if tag, types := w.w.beginDrag(pid); len(types) > 0 {
+			w.dnd.dragging = true
+			w.runDrag(tag, types)
+			w.dnd.dragging = false
+			if w.w != nil {
+				w.w.DragEnded()
+			}
+			return
+		}
+	}
 	w.ProcessEvent(pointer.Event{
 		Kind:      kind,
 		Source:    src,
@@ -900,56 +1415,120 @@ func (w *window) ReadClipboard() {
 	w.flushClipboard()
 }
 
-func (w *window) readClipboard() (string, error) {
-	mem, err := windows.GetClipboardData(windows.CF_UNICODETEXT)
-	if err != nil {
-		return "", err
-	}
-	ptr, err := windows.GlobalLock(mem)
-	if err != nil {
-		return "", err
-	}
-	defer windows.GlobalUnlock(mem)
-	return gowindows.UTF16PtrToString((*uint16)(unsafe.Pointer(ptr))), nil
-}
-
 const clipboardTimer = 1
 
 // flushClipboard does the pending clipboard work. While another program has
 // the clipboard open, it retries with backoff for a few seconds.
 func (w *window) flushClipboard() {
-	if !w.clipboard.read && w.clipboard.write == nil {
+	w.clipboard.mu.Lock()
+	hasPendingReads := !w.loop.delivering && len(w.clipboard.pendingReads) > 0
+	w.clipboard.mu.Unlock()
+	if !w.clipboard.read && w.clipboard.write == nil && !hasPendingReads {
 		return
 	}
 	err := windows.OpenClipboard(w.hwnd)
 	if err != nil && w.clipboard.tries < 7 {
 		w.clipboard.tries++
-		windows.SetTimer(w.hwnd, clipboardTimer, 10<<w.clipboard.tries, 0)
-		return
+		if windows.SetTimer(w.hwnd, clipboardTimer, 10<<w.clipboard.tries, 0) == nil {
+			return
+		}
 	}
 	w.clipboard.tries = 0
-	var content string
-	if err == nil {
-		if c := w.clipboard.write; c != nil {
-			w.writeClipboard(string(c.data), c.sensitive)
-		}
-		if w.clipboard.read {
-			content, _ = w.readClipboard()
-		}
-		windows.CloseClipboard()
-	}
+	write := w.clipboard.write
+	read := w.clipboard.read
 	w.clipboard.write = nil
-	if w.clipboard.read {
-		w.clipboard.read = false
-		w.processDataEvent(content)
+	w.clipboard.read = false
+	var pendingReads []clipboardReadReq
+	if !w.loop.delivering {
+		w.clipboard.mu.Lock()
+		pendingReads = w.clipboard.pendingReads
+		w.clipboard.pendingReads = nil
+		w.clipboard.mu.Unlock()
+	}
+	var formats map[string]uint32
+	if err == nil {
+		if write != nil && !w.takeClipboard(*write) {
+			w.w.ClipboardEnded()
+		}
+		if read {
+			formats = w.enumClipboardFormats()
+		}
+		w.fulfillClipboardReads(pendingReads, nil)
+		windows.CloseClipboard()
+	} else {
+		if write != nil {
+			w.clipboard.owner = nil
+			w.clipboard.formats = nil
+			w.w.ClipboardEnded()
+		}
+		w.fulfillClipboardReads(pendingReads, err)
+	}
+	if read {
+		w.deliverClipboardRead(formats)
 	}
 }
 
-func (w *window) processDataEvent(content string) {
-	w.ProcessEvent(transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(content))
+func (w *window) fulfillClipboardReads(requests []clipboardReadReq, openErr error) {
+	for _, req := range requests {
+		if openErr != nil {
+			req.drop.deliver(nil, openErr)
+			continue
+		}
+		handle, err := windows.GetClipboardData(req.format)
+		if err != nil {
+			req.drop.deliver(nil, err)
+			continue
+		}
+		req.drop.deliver(readTransferData(handle, uint16(req.format)))
+	}
+}
+
+func (w *window) enumClipboardFormats() map[string]uint32 {
+	formats := make(map[string]uint32)
+	for format := windows.EnumClipboardFormats(0); format != 0; format = windows.EnumClipboardFormats(format) {
+		switch format {
+		case windows.CF_UNICODETEXT:
+			formats[textMimeType] = format
+		case windows.CF_HDROP:
+			formats[fileDropType] = format
+		default:
+			name := windows.GetClipboardFormatName(uint16(format))
+			if mime, ok := strings.CutPrefix(name, dragFormatPrefix); ok && mime != "" {
+				formats[mime] = format
+			}
+		}
+	}
+	return formats
+}
+
+type clipboardReadReq struct {
+	format uint32
+	drop   *dropReader
+}
+
+func (w *window) deliverClipboardRead(formats map[string]uint32) {
+	w.ProcessEvent(transfer.TargetEvent{
+		Method: transfer.Clipboard,
+		Types:  slices.Sorted(maps.Keys(formats)),
+		Open: func(mime string) io.ReadCloser {
+			format, ok := formats[mime]
+			if !ok {
+				return nil
+			}
+			drop := &dropReader{ready: make(chan io.ReadCloser, 1)}
+			w.clipboard.mu.Lock()
+			defer w.clipboard.mu.Unlock()
+			if w.hwnd == 0 {
+				drop.deliver(nil, errors.New("app: window closed"))
+			} else if err := windows.PostMessage(w.hwnd, _WM_CLIPBOARD_READ, 0, 0); err != nil {
+				drop.deliver(nil, err)
+			} else {
+				w.clipboard.pendingReads = append(w.clipboard.pendingReads, clipboardReadReq{
+					format: format,
+					drop:   drop,
+				})
+			}
+			return drop
 		},
 	})
 }
@@ -1055,20 +1634,20 @@ func (w *window) Configure(options []Option) {
 	}
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
 	w.clipboard.write = &c
 	w.flushClipboard()
 }
 
-func (w *window) writeClipboard(s string, sensitive bool) error {
+func (w *window) takeClipboard(c clipboard.WriteCmd) bool {
+	// Clear owner before EmptyClipboard so WM_DESTROYCLIPBOARD does not
+	// cancel the new Router owner.
+	w.clipboard.owner = nil
+	w.clipboard.formats = nil
 	if err := windows.EmptyClipboard(); err != nil {
-		return err
+		return false
 	}
-	u16, err := gowindows.UTF16FromString(s)
-	if err != nil {
-		return err
-	}
-	if sensitive {
+	if c.Sensitive {
 		// These registered formats with the DWORD 0 keep the content out of
 		// clipboard monitors, the clipboard history (Win+V) and the cloud
 		// clipboard. They are set before the content itself. A format that
@@ -1087,9 +1666,57 @@ func (w *window) writeClipboard(s string, sensitive bool) error {
 			setClipboardData(format, unsafe.Slice((*byte)(unsafe.Pointer(&v)), unsafe.Sizeof(v)))
 		}
 	}
-	n := len(u16) * int(unsafe.Sizeof(u16[0]))
-	text := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(u16))), n)
-	return setClipboardData(windows.CF_UNICODETEXT, text)
+	registered := make(map[uint32]string)
+	for _, mime := range c.Types {
+		for _, format := range dragFormats(mime) {
+			id := uint32(format.Format)
+			if _, exists := registered[id]; exists {
+				break
+			}
+			if windows.SetClipboardData(id, 0) == nil {
+				registered[id] = mime
+				break
+			}
+		}
+	}
+	if len(registered) == 0 {
+		return false
+	}
+	w.clipboard.owner = c.Tag
+	w.clipboard.formats = registered
+	return true
+}
+
+func (w *window) renderClipboardFormat(format uint32) {
+	mime, ok := w.clipboard.formats[format]
+	if !ok {
+		return
+	}
+	handle := w.requestTransferData(w.clipboard.owner, uint16(format), mime)
+	if handle == 0 {
+		return
+	}
+	if err := windows.SetClipboardData(format, handle); err != nil {
+		windows.GlobalFree(handle)
+		return
+	}
+	delete(w.clipboard.formats, format)
+}
+
+func (w *window) renderAllClipboardFormats() {
+	if w.loop.delivering || len(w.clipboard.formats) == 0 {
+		return
+	}
+	if err := windows.OpenClipboard(w.hwnd); err != nil {
+		return
+	}
+	defer windows.CloseClipboard()
+	if windows.GetClipboardOwner() != w.hwnd {
+		return
+	}
+	for format := range w.clipboard.formats {
+		w.renderClipboardFormat(format)
+	}
 }
 
 // setClipboardData puts a copy of data on the open clipboard in format.
@@ -1162,10 +1789,6 @@ func loadCursor(cursor pointer.Cursor) (syscall.Handle, error) {
 	default:
 		return windows.LoadCursor(windowsCursor[cursor])
 	}
-}
-
-func (w *window) SetFileDropEnabled(enabled bool) {
-	windows.DragAcceptFiles(w.hwnd, enabled)
 }
 
 func (w *window) ShowTextInput(show bool) {

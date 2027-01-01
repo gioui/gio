@@ -5,18 +5,26 @@
 package app
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"io"
+	"net/url"
 	"runtime"
 	"runtime/cgo"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"gioui.org/internal/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
+	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
@@ -44,43 +52,18 @@ __attribute__ ((visibility ("hidden"))) CFTypeRef gio_createView(int presentWith
 __attribute__ ((visibility ("hidden"))) CFTypeRef gio_createWindow(CFTypeRef viewRef, CGFloat width, CGFloat height);
 __attribute__ ((visibility ("hidden"))) void gio_viewSetHandle(CFTypeRef viewRef, uintptr_t handle);
 
-static void setFileDrop(CFTypeRef viewRef, bool accept) {
-	@autoreleasepool {
-		NSView *view = (__bridge NSView *)viewRef;
-		if (accept) {
-			[view registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSFilenamesPboardType]];
-		} else {
-			[view unregisterDraggedTypes];
-		}
-	}
-}
-
-static void writeClipboard(CFTypeRef str, int sensitive) {
-	@autoreleasepool {
-		NSString *s = (__bridge NSString *)str;
-		NSPasteboard *p = NSPasteboard.generalPasteboard;
-		// The marker types of the nspasteboard.org convention, with empty
-		// data, tell clipboard managers to keep no history of sensitive
-		// content. They are set before the content itself.
-		NSArray<NSPasteboardType> *markers = @[];
-		if (sensitive) {
-			markers = @[@"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType"];
-		}
-		[p declareTypes:[markers arrayByAddingObject:NSPasteboardTypeString] owner:nil];
-		for (NSPasteboardType t in markers) {
-			[p setData:[NSData data] forType:t];
-		}
-		[p setString:s forType:NSPasteboardTypeString];
-	}
-}
-
-static CFTypeRef readClipboard(void) {
-	@autoreleasepool {
-		NSPasteboard *p = NSPasteboard.generalPasteboard;
-		NSString *content = [p stringForType:NSPasteboardTypeString];
-		return (__bridge_retained CFTypeRef)content;
-	}
-}
+void gio_setDropTypes(CFTypeRef view, CFTypeRef types);
+CFTypeRef gio_pasteboardType(CFTypeRef mime);
+CFTypeRef gio_generalPasteboard(void);
+CFTypeRef gio_clipboardTypes(CFTypeRef pasteboard);
+int gio_writeClipboard(CFTypeRef view, CFTypeRef types, int sensitive);
+void gio_clearClipboardProvider(CFTypeRef view);
+void gio_wakeupClipboard(CFTypeRef view);
+CFDataRef gio_dropData(CFTypeRef pasteboard, CFTypeRef mime);
+CFTypeRef gio_dropPaths(CFTypeRef pasteboard);
+void gio_beginDragSession(CFTypeRef view, CFTypeRef event, CFTypeRef types, CFTypeRef fileListData, CFTypeRef fileURLs);
+static CFTypeRef newDragTypes(void) {return (__bridge_retained CFTypeRef)[NSMutableArray new];}
+static void addDragType(CFTypeRef types, CFTypeRef mime) {[(__bridge NSMutableArray *)types addObject:(__bridge NSString *)mime];}
 
 static CFTypeRef fileDropPath(CFTypeRef paths, NSUInteger index) {
 	NSArray<NSString *> *array = (__bridge NSArray *)paths;
@@ -390,8 +373,18 @@ type window struct {
 	redraw      chan struct{}
 	cursor      pointer.Cursor
 	pointerBtns pointer.Buttons
-	loop        *eventLoop
-	lastMods    C.NSUInteger
+	dnd         struct {
+		source event.Tag
+		types  map[string]string
+	}
+	clipboard struct {
+		owner        event.Tag
+		types        map[string]string
+		mu           sync.Mutex
+		pendingReads []macClipboardRead
+	}
+	loop     *eventLoop
+	lastMods C.NSUInteger
 
 	scale  float32
 	config Config
@@ -422,28 +415,111 @@ func (w *window) contextView() C.CFTypeRef {
 	return w.view
 }
 
+type macClipboardRead struct {
+	mime string
+	drop *dropReader
+}
+
 func (w *window) ReadClipboard() {
-	cstr := C.readClipboard()
-	if cstr != 0 {
-		defer C.CFRelease(cstr)
+	pboard := C.gio_generalPasteboard()
+	ctypes := C.gio_clipboardTypes(pboard)
+	defer C.CFRelease(ctypes)
+	count := int(C.CFArrayGetCount(C.CFArrayRef(ctypes)))
+	types := make([]string, count)
+	for i := range count {
+		types[i] = nsstringToString(C.fileDropPath(ctypes, C.NSUInteger(i)))
 	}
-	content := nsstringToString(cstr)
-	w.ProcessEvent(transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(content))
+	w.ProcessEvent(transfer.TargetEvent{
+		Method: transfer.Clipboard,
+		Types:  types,
+		Open: func(mime string) io.ReadCloser {
+			if !slices.Contains(types, mime) {
+				return nil
+			}
+			drop := &dropReader{ready: make(chan io.ReadCloser, 1)}
+			w.clipboard.mu.Lock()
+			view := w.view
+			if view != 0 {
+				w.clipboard.pendingReads = append(w.clipboard.pendingReads, macClipboardRead{
+					mime: mime,
+					drop: drop,
+				})
+				C.gio_wakeupClipboard(view)
+			}
+			w.clipboard.mu.Unlock()
+			if view == 0 {
+				drop.deliver(nil, errors.New("app: window closed"))
+			}
+			return drop
 		},
 	})
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	cstr := stringToNSString(string(c.data))
-	defer C.CFRelease(cstr)
+//export gio_onClipboardRead
+func gio_onClipboardRead(h C.uintptr_t) {
+	w := windowFor(h)
+	w.clipboard.mu.Lock()
+	reads := w.clipboard.pendingReads
+	w.clipboard.pendingReads = nil
+	w.clipboard.mu.Unlock()
+	if len(reads) == 0 {
+		return
+	}
+	pboard := C.gio_generalPasteboard()
+	for _, req := range reads {
+		req.drop.deliver(readPasteboardDrop(pboard, req.mime))
+	}
+}
+
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	pboardTypes := C.newDragTypes()
+	defer C.CFRelease(pboardTypes)
+	typeMap := make(map[string]string, len(c.Types))
+	for _, mime := range c.Types {
+		name := stringToNSString(mime)
+		ptype := C.gio_pasteboardType(name)
+		C.CFRelease(name)
+		key := nsstringToString(ptype)
+		if _, exists := typeMap[key]; exists {
+			C.CFRelease(ptype)
+			continue
+		}
+		typeMap[key] = mime
+		C.addDragType(pboardTypes, ptype)
+		C.CFRelease(ptype)
+	}
+	w.clipboard.owner = c.Tag
+	w.clipboard.types = typeMap
 	var sens C.int
-	if c.sensitive {
+	if c.Sensitive {
 		sens = 1
 	}
-	C.writeClipboard(cstr, sens)
+	if C.gio_writeClipboard(w.view, pboardTypes, sens) == 0 {
+		w.clipboard.owner = nil
+		w.clipboard.types = nil
+		w.w.ClipboardEnded()
+	}
+}
+
+//export gio_readClipboardData
+func gio_readClipboardData(h C.uintptr_t, ptype C.CFTypeRef) C.CFDataRef {
+	w := windowFor(h)
+	if w.loop.delivering || w.clipboard.owner == nil {
+		return 0
+	}
+	mime, ok := w.clipboard.types[nsstringToString(ptype)]
+	if !ok {
+		return 0
+	}
+	return w.requestTransferData(w.clipboard.owner, mime)
+}
+
+//export gio_onClipboardEnded
+func gio_onClipboardEnded(h C.uintptr_t) {
+	w := windowFor(h)
+	w.clipboard.owner = nil
+	w.clipboard.types = nil
+	w.w.ClipboardEnded()
 }
 
 func (w *window) updateWindowMode() {
@@ -591,10 +667,6 @@ func (w *window) EditorStateChanged(old, new editorState) {
 	}
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {
-	C.setFileDrop(w.view, C.bool(enabled))
-}
-
 func (w *window) ShowTextInput(show bool) {}
 
 func (w *window) SetInputHint(_ key.InputHint) {}
@@ -738,6 +810,12 @@ func gio_onMouse(h C.uintptr_t, evt C.CFTypeRef, cdir C.int, cbtn C.NSInteger, x
 	var typ pointer.Kind
 	switch cdir {
 	case C.MOUSE_MOVE:
+		if w.dnd.source != nil {
+			return
+		}
+		if w.pointerBtns == pointer.ButtonPrimary && w.startDrag(evt) {
+			return
+		}
 		typ = pointer.Move
 	case C.MOUSE_UP:
 		typ = pointer.Release
@@ -769,19 +847,226 @@ func gio_onMouse(h C.uintptr_t, evt C.CFTypeRef, cdir C.int, cbtn C.NSInteger, x
 	})
 }
 
-//export gio_onFileDrop
-func gio_onFileDrop(h C.uintptr_t, paths C.CFTypeRef, count C.NSUInteger, x, y C.CGFloat) {
+func (w *window) SetDropTypes(types []string) {
+	array := C.newDragTypes()
+	defer C.CFRelease(array)
+	for _, mime := range types {
+		name := stringToNSString(mime)
+		C.addDragType(array, name)
+		C.CFRelease(name)
+	}
+	C.gio_setDropTypes(w.view, array)
+}
+
+func (w *window) startDrag(evt C.CFTypeRef) bool {
+	tag, types := w.w.beginDrag(0)
+	if len(types) == 0 {
+		return false
+	}
+	w.dnd.source = tag
+	pboardTypes := C.newDragTypes()
+	defer C.CFRelease(pboardTypes)
+	w.dnd.types = make(map[string]string, len(types))
+	for _, mime := range types {
+		name := stringToNSString(mime)
+		ptype := C.gio_pasteboardType(name)
+		C.CFRelease(name)
+		w.dnd.types[nsstringToString(ptype)] = mime
+		C.addDragType(pboardTypes, ptype)
+		C.CFRelease(ptype)
+	}
+	var fileListData C.CFTypeRef
+	var fileURLs C.CFTypeRef
+	if slices.Contains(types, fileDropType) {
+		if data := w.requestTransferData(w.dnd.source, fileDropType); data != 0 {
+			defer C.CFRelease(C.CFTypeRef(data))
+			if n := int(C.CFDataGetLength(data)); n > 0 {
+				fileListData = C.CFTypeRef(data)
+				list := unsafe.Slice((*byte)(unsafe.Pointer(C.CFDataGetBytePtr(data))), n)
+				fileURLs = C.newDragTypes()
+				defer C.CFRelease(fileURLs)
+				for line := range strings.SplitSeq(string(list), "\n") {
+					line = strings.TrimSpace(line)
+					u, err := url.Parse(line)
+					if err != nil || u.Scheme != "file" {
+						continue
+					}
+					nsurl := stringToNSString(u.String())
+					C.addDragType(fileURLs, nsurl)
+					C.CFRelease(nsurl)
+				}
+			}
+		}
+		if w.dnd.source == nil {
+			return true
+		}
+	}
+	C.gio_beginDragSession(w.view, evt, pboardTypes, fileListData, fileURLs)
+	return true
+}
+
+type cfDataWriter struct {
+	ref    C.CFMutableDataRef
+	done   chan struct{}
+	closed bool
+}
+
+func newCFDataWriter() *cfDataWriter {
+	return &cfDataWriter{
+		ref:  C.CFDataCreateMutable(0, 0),
+		done: make(chan struct{}),
+	}
+}
+
+func (w *cfDataWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if w.ref == 0 {
+		return 0, errors.New("failed to allocate drag buffer")
+	}
+	if len(p) > 0 {
+		C.CFDataAppendBytes(w.ref, (*C.UInt8)(unsafe.SliceData(p)), C.CFIndex(len(p)))
+	}
+	return len(p), nil
+}
+
+func (w *cfDataWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	close(w.done)
+	return nil
+}
+
+func (w *window) requestTransferData(tag event.Tag, mime string) C.CFDataRef {
+	var writer *cfDataWriter
+	done := false
+	w.w.ProcessEvent(input.TransferRequestEvent{
+		Target: tag,
+		Type:   mime,
+		Open: func() io.WriteCloser {
+			writer = newCFDataWriter()
+			done = true
+			return writer
+		},
+		Discard: func() { done = true },
+	})
+	for !done {
+		w.loop.drawTransferFrame()
+	}
+	if writer == nil {
+		return 0
+	}
+	<-writer.done
+	return C.CFDataRef(writer.ref)
+}
+
+//export gio_readDragData
+func gio_readDragData(h C.uintptr_t, ptype C.CFTypeRef) C.CFDataRef {
 	w := windowFor(h)
+	mime, ok := w.dnd.types[nsstringToString(ptype)]
+	if !ok {
+		return 0
+	}
+	return w.requestTransferData(w.dnd.source, mime)
+}
+
+//export gio_onDragEnded
+func gio_onDragEnded(h C.uintptr_t) {
+	w := windowFor(h)
+	w.dnd.source = nil
+	w.dnd.types = nil
+	w.pointerBtns &^= pointer.ButtonPrimary
+	w.w.DragEnded()
+}
+
+//export gio_onPlatformDrag
+func gio_onPlatformDrag(h C.uintptr_t, types C.CFTypeRef, count C.NSUInteger, x, y C.CGFloat) C.bool {
+	w := windowFor(h)
+	pos := f32.Point{X: float32(x) * w.scale, Y: float32(y) * w.scale}
+	offered := make([]string, int(count))
+	for index := range int(count) {
+		offered[index] = nsstringToString(C.fileDropPath(types, C.NSUInteger(index)))
+	}
+	if w.w.UpdateDrag(offered, pos) {
+		w.draw()
+	}
+	return C.bool(w.w.DragMime() != "")
+}
+
+type cfDataReader struct {
+	*bytes.Reader
+	ref C.CFTypeRef
+}
+
+func (r *cfDataReader) Close() error {
+	if r.ref != 0 {
+		r.Reader = nil
+		C.CFRelease(r.ref)
+		r.ref = 0
+	}
+	return nil
+}
+
+//export gio_onDataDrop
+func gio_onDataDrop(handle C.uintptr_t, pasteboard C.CFTypeRef, pointX, pointY C.CGFloat) C.bool {
+	win := windowFor(handle)
+	pos := f32.Pt(float32(pointX)*win.scale, float32(pointY)*win.scale)
+	drop := &dropReader{ready: make(chan io.ReadCloser, 1)}
+	var selected string
+	done := false
+	win.w.ProcessEvent(input.TransferDropEvent{
+		Position: pos,
+		Open: func(mime string) io.ReadCloser {
+			selected = mime
+			done = true
+			return drop
+		},
+		Discard: func() { done = true },
+	})
+	for !done {
+		win.loop.drawTransferFrame()
+	}
+	if selected == "" {
+		return false
+	}
+	return C.bool(drop.deliver(readPasteboardDrop(pasteboard, selected)))
+}
+
+//export gio_onPlatformDragExited
+func gio_onPlatformDragExited(h C.uintptr_t) {
+	win := windowFor(h)
+	if win.w.CancelDrag() {
+		win.draw()
+	}
+}
+
+func readPasteboardDrop(pasteboard C.CFTypeRef, mime string) (io.ReadCloser, error) {
+	name := stringToNSString(mime)
+	data := C.gio_dropData(pasteboard, name)
+	C.CFRelease(name)
+	if data != 0 {
+		payload := unsafe.Slice((*byte)(unsafe.Pointer(C.CFDataGetBytePtr(data))), int(C.CFDataGetLength(data)))
+		return &cfDataReader{Reader: bytes.NewReader(payload), ref: C.CFTypeRef(data)}, nil
+	}
+	if mime != fileDropType {
+		return nil, fmt.Errorf("app: failed to read %s from pasteboard", mime)
+	}
+	paths := C.gio_dropPaths(pasteboard)
+	defer C.CFRelease(paths)
+	count := C.CFArrayGetCount(C.CFArrayRef(paths))
 	files := make([]string, 0, int(count))
-	for i := range int(count) {
-		if path := nsstringToString(C.fileDropPath(paths, C.NSUInteger(i))); path != "" {
+	for index := range int(count) {
+		if path := nsstringToString(C.fileDropPath(paths, C.NSUInteger(index))); path != "" {
 			files = append(files, path)
 		}
 	}
-	if len(files) > 0 {
-		pos := f32.Point{X: float32(x) * w.scale, Y: float32(y) * w.scale}
-		w.ProcessEvent(fileDropEvent(pos, files))
+	if len(files) == 0 {
+		return nil, errors.New("app: no file URLs on pasteboard")
 	}
+	return fileDropReader(files), nil
 }
 
 //export gio_onDraw
@@ -1056,11 +1341,24 @@ func gio_onAttached(h C.uintptr_t, attached C.int) {
 //export gio_onDestroy
 func gio_onDestroy(h C.uintptr_t) {
 	w := windowFor(h)
+	w.dnd.source = nil
+	w.dnd.types = nil
+	w.clipboard.owner = nil
+	w.clipboard.types = nil
+	w.clipboard.mu.Lock()
+	C.gio_clearClipboardProvider(w.view)
+	reads := w.clipboard.pendingReads
+	w.clipboard.pendingReads = nil
+	w.view = 0
+	w.clipboard.mu.Unlock()
+	closeErr := errors.New("app: window closed")
+	for _, req := range reads {
+		req.drop.deliver(nil, closeErr)
+	}
 	w.ProcessEvent(DestroyEvent{})
 	w.displayLink.Close()
 	w.displayLink = nil
 	cgo.Handle(h).Delete()
-	w.view = 0
 }
 
 //export gio_onCloseRequest

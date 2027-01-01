@@ -78,22 +78,20 @@ import "C"
 
 import (
 	"image"
-	"io"
 	"os"
 	"runtime"
 	"runtime/cgo"
 	"runtime/debug"
-	"strings"
 	"time"
 	"unicode/utf16"
 	"unsafe"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
-	"gioui.org/io/transfer"
 	"gioui.org/op"
 	"gioui.org/unit"
 )
@@ -142,7 +140,7 @@ func onCreate(view, controller C.CFTypeRef) {
 		w.draw(false)
 	})
 	if err != nil {
-		w.w.ProcessEvent(DestroyEvent{Err: err})
+		w.ProcessEvent(DestroyEvent{Err: err})
 		return
 	}
 	w.displayLink = dl
@@ -296,24 +294,27 @@ func onTouch(h C.uintptr_t, last C.int, touchRef C.CFTypeRef, phase C.NSInteger,
 
 func (w *window) ReadClipboard() {
 	cstr := C.readClipboard()
+	if cstr == 0 {
+		w.ProcessEvent(emptyClipboardEvent())
+		return
+	}
 	defer C.CFRelease(cstr)
 	content := nsstringToString(cstr)
-	w.ProcessEvent(transfer.DataEvent{
-		Type: "application/text",
-		Open: func() io.ReadCloser {
-			return io.NopCloser(strings.NewReader(content))
-		},
-	})
+	w.ProcessEvent(clipboardEvent(content))
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	u16 := utf16.Encode([]rune(string(c.data)))
-	chars := (*C.unichar)(unsafe.Pointer(unsafe.SliceData(u16)))
-	var sens C.int
-	if c.sensitive {
-		sens = 1
-	}
-	C.writeClipboard(chars, C.NSUInteger(len(u16)), sens)
+func (w *window) SetDropTypes([]string) {}
+
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	w.w.readClipboardText(c, func(text string) {
+		u16 := utf16.Encode([]rune(text))
+		chars := (*C.unichar)(unsafe.Pointer(unsafe.SliceData(u16)))
+		var sens C.int
+		if c.Sensitive {
+			sens = 1
+		}
+		C.writeClipboard(chars, C.NSUInteger(len(u16)), sens)
+	})
 }
 
 func (w *window) Configure([]Option) {
@@ -367,8 +368,6 @@ func (w *window) lookupTouch(last bool, touch C.CFTypeRef) pointer.ID {
 func (w *window) contextView() C.CFTypeRef {
 	return w.view
 }
-
-func (w *window) SetFileDropEnabled(enabled bool) {}
 
 func (w *window) ShowTextInput(show bool) {
 	if show {

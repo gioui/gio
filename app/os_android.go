@@ -123,7 +123,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -131,18 +130,16 @@ import (
 	"runtime/cgo"
 	"runtime/debug"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
 	"unsafe"
 
-	"gioui.org/io/transfer"
-
 	"gioui.org/internal/f32color"
 	"gioui.org/op"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -1244,8 +1241,6 @@ func (w *window) EditorStateChanged(old, new editorState) {
 	})
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {}
-
 func (w *window) ShowTextInput(show bool) {
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		if show {
@@ -1405,15 +1400,19 @@ func newWindow(window *callbacks, options []Option) {
 	<-mainWindow.windows
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	runInJVM(javaVM(), func(env *C.JNIEnv) {
-		jstr := javaString(env, string(c.data))
-		jsensitive := jvalue(C.JNI_FALSE)
-		if c.sensitive {
-			jsensitive = jvalue(C.JNI_TRUE)
-		}
-		callStaticVoidMethod(env, android.gioCls, android.mwriteClipboard,
-			jvalue(android.appCtx), jvalue(jstr), jsensitive)
+func (w *window) SetDropTypes([]string) {}
+
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	w.callbacks.readClipboardText(c, func(text string) {
+		runInJVM(javaVM(), func(env *C.JNIEnv) {
+			jstr := javaString(env, text)
+			jsensitive := jvalue(C.JNI_FALSE)
+			if c.Sensitive {
+				jsensitive = jvalue(C.JNI_TRUE)
+			}
+			callStaticVoidMethod(env, android.gioCls, android.mwriteClipboard,
+				jvalue(android.appCtx), jvalue(jstr), jsensitive)
+		})
 	})
 }
 
@@ -1421,16 +1420,11 @@ func (w *window) ReadClipboard() {
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		c, err := callStaticObjectMethod(env, android.gioCls, android.mreadClipboard,
 			jvalue(android.appCtx))
-		if err != nil {
+		if err != nil || c == 0 {
+			w.processEvent(emptyClipboardEvent())
 			return
 		}
-		content := goString(env, C.jstring(c))
-		w.processEvent(transfer.DataEvent{
-			Type: "application/text",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(strings.NewReader(content))
-			},
-		})
+		w.processEvent(clipboardEvent(goString(env, C.jstring(c))))
 	})
 }
 

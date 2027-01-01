@@ -57,6 +57,8 @@ type FrameEvent struct {
 	Frame func(frame *op.Ops)
 	// Source is the interface between the window and widgets.
 	Source input.Source
+	// Invalidate schedules a new frame. It is safe for concurrent use.
+	Invalidate func()
 }
 
 // URLEvent is generated for external requests to open a URL. Unlike window specific events,
@@ -130,6 +132,7 @@ func NewContext(ops *op.Ops, e FrameEvent) layout.Context {
 		Ops:         ops,
 		Now:         e.Now,
 		Source:      e.Source,
+		Invalidate:  e.Invalidate,
 		Metric:      e.Metric,
 		Constraints: layout.Exact(size),
 	}

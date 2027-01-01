@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/op"
@@ -191,14 +192,13 @@ type driver interface {
 	NewContext() (context, error)
 	// ReadClipboard requests the clipboard content.
 	ReadClipboard()
-	// WriteClipboard requests a clipboard write.
-	WriteClipboard(c clipboardContent)
+	// WriteClipboard requests clipboard ownership.
+	WriteClipboard(c clipboard.WriteCmd)
+	SetDropTypes(types []string)
 	// Configure the window.
 	Configure([]Option)
 	// SetCursor updates the current cursor to name.
 	SetCursor(cursor pointer.Cursor)
-	// SetFileDropEnabled enables or disables file drops for the window.
-	SetFileDropEnabled(enabled bool)
 	// Perform actions on the window.
 	Perform(system.Action)
 	// EditorStateChanged notifies the driver that the editor state changed.
@@ -209,15 +209,6 @@ type driver interface {
 	Frame(frame *op.Ops)
 	// ProcessEvent processes an event.
 	ProcessEvent(e event.Event)
-}
-
-// clipboardContent is the content of a clipboard write.
-type clipboardContent struct {
-	mime string
-	data []byte
-	// sensitive marks data for clipboard managers where the platform
-	// supports it, see [gioui.org/io/clipboard.WriteCmd].
-	sensitive bool
 }
 
 type windowRendezvous struct {

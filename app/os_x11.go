@@ -29,7 +29,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -39,11 +38,11 @@ import (
 	"unsafe"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
-	"gioui.org/io/transfer"
 	"gioui.org/op"
 	"gioui.org/unit"
 
@@ -109,7 +108,10 @@ type x11Window struct {
 
 	pointerBtns pointer.Buttons
 
-	clipboard clipboardContent
+	clipboard struct {
+		data      []byte
+		sensitive bool
+	}
 	cursor    pointer.Cursor
 	config    Config
 	closing   *ClosingEvent
@@ -161,10 +163,15 @@ func (w *x11Window) ReadClipboard() {
 	C.XConvertSelection(w.x, w.atoms.clipboard, w.atoms.utf8string, w.atoms.clipboardContent, w.xw, C.CurrentTime)
 }
 
-func (w *x11Window) WriteClipboard(c clipboardContent) {
-	w.clipboard = c
-	C.XSetSelectionOwner(w.x, w.atoms.clipboard, w.xw, C.CurrentTime)
-	C.XSetSelectionOwner(w.x, w.atoms.primary, w.xw, C.CurrentTime)
+func (w *x11Window) SetDropTypes([]string) {}
+
+func (w *x11Window) WriteClipboard(c clipboard.WriteCmd) {
+	w.w.readClipboardText(c, func(text string) {
+		w.clipboard.data = []byte(text)
+		w.clipboard.sensitive = c.Sensitive
+		C.XSetSelectionOwner(w.x, w.atoms.clipboard, w.xw, C.CurrentTime)
+		C.XSetSelectionOwner(w.x, w.atoms.primary, w.xw, C.CurrentTime)
+	})
 }
 
 func (w *x11Window) Configure(options []Option) {
@@ -333,8 +340,6 @@ func (w *x11Window) SetCursor(cursor pointer.Cursor) {
 	// XDefineCursor will use the default cursor.
 	C.XDefineCursor(w.x, w.xw, c)
 }
-
-func (w *x11Window) SetFileDropEnabled(enabled bool) {}
 
 func (w *x11Window) ShowTextInput(show bool) {}
 
@@ -755,29 +760,21 @@ func (h *x11EventHandler) handleEvents() bool {
 			// redraw will be done by a later expose event
 		case C.SelectionNotify:
 			cevt := (*C.XSelectionEvent)(unsafe.Pointer(xev))
-			prop := w.atoms.clipboardContent
-			if cevt.property != prop {
-				break
-			}
 			if cevt.selection != w.atoms.clipboard {
 				break
 			}
 			var text C.XTextProperty
-			if st := C.XGetTextProperty(w.x, w.xw, &text, prop); st == 0 {
-				// Failed; ignore.
+			if cevt.property != w.atoms.clipboardContent || C.XGetTextProperty(w.x, w.xw, &text, cevt.property) == 0 {
+				w.ProcessEvent(emptyClipboardEvent())
 				break
 			}
-			if text.format != 8 || text.encoding != w.atoms.utf8string {
-				// Ignore non-utf-8 encoded strings.
-				break
+			if text.format == 8 && text.encoding == w.atoms.utf8string {
+				str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
+				w.ProcessEvent(clipboardEvent(str))
+			} else {
+				w.ProcessEvent(emptyClipboardEvent())
 			}
-			str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
-			w.ProcessEvent(transfer.DataEvent{
-				Type: "application/text",
-				Open: func() io.ReadCloser {
-					return io.NopCloser(strings.NewReader(str))
-				},
-			})
+			C.XFree(unsafe.Pointer(text.value))
 		case C.SelectionRequest:
 			cevt := (*C.XSelectionRequestEvent)(unsafe.Pointer(xev))
 			// reply tells the requestor that the data is in property, or,

@@ -4,35 +4,44 @@ package input
 
 import (
 	"io"
-	"slices"
 
 	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
+	"gioui.org/io/transfer"
 )
+
+type clipboardText string
+
+func (text *clipboardText) send(writer io.WriteCloser) {
+	defer writer.Close()
+	io.WriteString(writer, string(*text))
+}
 
 // clipboardState contains the state for clipboard event routing.
 type clipboardState struct {
 	receivers []event.Tag
+	owner     event.Tag
+}
+
+func (state clipboardState) cancel(events []taggedEvent) []taggedEvent {
+	if _, snapshot := state.owner.(*clipboardText); snapshot || state.owner == nil {
+		return events
+	}
+	return append(events, taggedEvent{tag: state.owner, event: transfer.CancelEvent{}})
 }
 
 type clipboardQueue struct {
-	// request avoid read clipboard every frame while waiting.
+	// requested avoids reading the clipboard every frame while waiting.
 	requested bool
-	mime      string
-	text      []byte
-	// sensitive is whether text is marked as sensitive.
-	sensitive bool
+	// write holds the latest pending clipboard ownership request.
+	write clipboard.WriteCmd
 }
 
-// WriteClipboard returns the most recent data to be copied
-// to the clipboard, if any.
-func (q *clipboardQueue) WriteClipboard() (mime string, content []byte, ok bool) {
-	if q.text == nil {
-		return "", nil, false
-	}
-	content = q.text
-	q.text = nil
-	return q.mime, content, true
+// WriteClipboard returns the most recent clipboard ownership request, if any.
+func (q *clipboardQueue) WriteClipboard() (clipboard.WriteCmd, bool) {
+	write := q.write
+	q.write = clipboard.WriteCmd{}
+	return write, write.Tag != nil
 }
 
 // ClipboardRequested reports if any new handler is waiting
@@ -52,21 +61,32 @@ func (q *clipboardQueue) Push(state clipboardState, e event.Event) (clipboardSta
 	return state, evts
 }
 
-func (q *clipboardQueue) ProcessWriteClipboard(req clipboard.WriteCmd) {
-	defer req.Data.Close()
-	content, err := io.ReadAll(req.Data)
-	if err != nil {
-		return
+func (q *clipboardQueue) ProcessWriteClipboard(state clipboardState, req clipboard.WriteCmd) (clipboardState, []taggedEvent) {
+	if req.Tag == nil && len(req.Types) == 0 {
+		text := clipboardText(req.Text)
+		req = clipboard.WriteCmd{Tag: &text, Types: []string{"text/plain"}, Sensitive: req.Sensitive}
+	} else {
+		var types []string
+		for _, mime := range req.Types {
+			if mime != "" {
+				types = append(types, mime)
+			}
+		}
+		if req.Tag == nil || len(types) == 0 || req.Text != "" {
+			return state, nil
+		}
+		req.Types = unique(types)
 	}
-	q.mime = req.Type
-	q.text = content
-	q.sensitive = req.Sensitive
+	var evts []taggedEvent
+	if state.owner != req.Tag {
+		evts = state.cancel(evts)
+	}
+	state.owner = req.Tag
+	q.write = req
+	return state, evts
 }
 
 func (q *clipboardQueue) ProcessReadClipboard(state clipboardState, tag event.Tag) clipboardState {
-	if slices.Contains(state.receivers, tag) {
-		return state
-	}
 	n := len(state.receivers)
 	state.receivers = append(state.receivers[:n:n], tag)
 	q.requested = true

@@ -89,7 +89,9 @@ type Editor struct {
 	scrollCaret bool
 	showCaret   bool
 
-	clicker gesture.Click
+	clicker  gesture.Click
+	pasteTag byte
+	pastes   []<-chan string
 
 	// history contains undo history.
 	history []modification
@@ -361,8 +363,28 @@ func condFilter(pred bool, f key.Filter) event.Filter {
 	}
 }
 
+func (e *Editor) applyPastes() bool {
+	for len(e.pastes) > 0 {
+		select {
+		case content, ok := <-e.pastes[0]:
+			e.pastes = e.pastes[1:]
+			if !ok || e.ReadOnly {
+				continue
+			}
+			e.scrollCaret = true
+			e.scroller.Stop()
+			if e.Insert(content) != 0 {
+				return true
+			}
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (e *Editor) processKey(gtx layout.Context) (EditorEvent, bool) {
-	if e.text.Changed() {
+	if e.text.Changed() || e.applyPastes() {
 		return ChangeEvent{}, true
 	}
 	caret, _ := e.text.Selection()
@@ -373,7 +395,7 @@ func (e *Editor) processKey(gtx layout.Context) (EditorEvent, bool) {
 	}
 	filters := []event.Filter{
 		key.FocusFilter{Target: e},
-		transfer.TargetFilter{Target: e, Type: "application/text"},
+		transfer.TargetFilter{Target: &e.pasteTag, Type: "text/plain"},
 		key.Filter{Focus: e, Name: key.NameEnter, Optional: key.ModShift},
 		key.Filter{Focus: e, Name: key.NameReturn, Optional: key.ModShift},
 
@@ -468,15 +490,28 @@ func (e *Editor) processKey(gtx layout.Context) (EditorEvent, bool) {
 				return submitEvent, true
 			}
 		// Complete a paste event, initiated by Shortcut-V in Editor.command().
-		case transfer.DataEvent:
-			e.scrollCaret = true
-			e.scroller.Stop()
-			content, err := io.ReadAll(ke.Open())
-			if err == nil {
-				if e.Insert(string(content)) != 0 {
-					return ChangeEvent{}, true
-				}
+		case transfer.TargetEvent:
+			if e.ReadOnly || ke.Method != transfer.Clipboard || len(ke.Types) == 0 {
+				break
 			}
+			reader := ke.Open("text/plain")
+			if reader == nil {
+				break
+			}
+			result := make(chan string, 1)
+			e.pastes = append(e.pastes, result)
+			invalidate := gtx.Invalidate
+			go func() {
+				content, err := io.ReadAll(reader)
+				reader.Close()
+				if err == nil {
+					result <- string(content)
+				}
+				close(result)
+				if invalidate != nil {
+					invalidate()
+				}
+			}()
 		case key.SelectionEvent:
 			e.scrollCaret = true
 			e.scroller.Stop()
@@ -518,17 +553,15 @@ func (e *Editor) command(gtx layout.Context, k key.Event) (EditorEvent, bool) {
 	}
 	if k.Modifiers.Contain(key.ModShortcut) {
 		switch k.Name {
-		// Initiate a paste operation, by requesting the clipboard contents; other
-		// half is in Editor.processKey() under clipboard.Event.
 		case "V":
 			if !e.ReadOnly {
-				gtx.Execute(clipboard.ReadCmd{Tag: e})
+				gtx.Execute(clipboard.ReadCmd{Tag: &e.pasteTag})
 			}
 		// Copy or Cut selection -- ignored if nothing selected.
 		case "C", "X":
 			e.scratch = e.text.SelectedText(e.scratch)
 			if text := string(e.scratch); text != "" {
-				gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(text))})
+				gtx.Execute(clipboard.WriteCmd{Text: text})
 				if k.Name == "X" && !e.ReadOnly {
 					if e.Delete(1) != 0 {
 						return ChangeEvent{}, true

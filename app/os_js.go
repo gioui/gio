@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"io"
 	"strings"
 	"syscall/js"
 	"time"
@@ -17,11 +16,11 @@ import (
 	"gioui.org/op"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
-	"gioui.org/io/transfer"
 	"gioui.org/unit"
 )
 
@@ -47,6 +46,7 @@ type window struct {
 	w                     *callbacks
 	redraw                js.Func
 	clipboardCallback     js.Func
+	clipboardFailed       js.Func
 	requestAnimationFrame js.Value
 	browserHistory        js.Value
 	visualViewport        js.Value
@@ -102,13 +102,11 @@ func newWindow(win *callbacks, options []Option) {
 		return nil
 	})
 	w.clipboardCallback = w.funcOf(func(this js.Value, args []js.Value) interface{} {
-		content := args[0].String()
-		w.processEvent(transfer.DataEvent{
-			Type: "application/text",
-			Open: func() io.ReadCloser {
-				return io.NopCloser(strings.NewReader(content))
-			},
-		})
+		w.processEvent(clipboardEvent(args[0].String()))
+		return nil
+	})
+	w.clipboardFailed = w.funcOf(func(js.Value, []js.Value) interface{} {
+		w.processEvent(emptyClipboardEvent())
 		return nil
 	})
 	w.addEventListeners()
@@ -497,7 +495,7 @@ func (w *window) addEventListeners() {
 		return nil
 	})
 	w.addEventListener(w.tarea, "paste", func(this js.Value, args []js.Value) interface{} {
-		if w.clipboard.IsUndefined() {
+		if !w.clipboard.Truthy() || !w.clipboard.Get("readText").Truthy() {
 			return nil
 		}
 		// Prevents duplicated-paste, since "paste" is already handled through Clipboard API.
@@ -860,22 +858,23 @@ func (w *window) SetAnimating(anim bool) {
 }
 
 func (w *window) ReadClipboard() {
-	if w.clipboard.IsUndefined() {
+	if !w.clipboard.Truthy() || !w.clipboard.Get("readText").Truthy() {
+		w.processEvent(emptyClipboardEvent())
 		return
 	}
-	if w.clipboard.Get("readText").Truthy() {
-		w.clipboard.Call("readText").Call("then", w.clipboardCallback)
-	}
+	w.clipboard.Call("readText").Call("then", w.clipboardCallback, w.clipboardFailed)
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	if w.clipboard.IsUndefined() {
+func (w *window) SetDropTypes([]string) {}
+
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	if !w.clipboard.Truthy() || !w.clipboard.Get("writeText").Truthy() {
+		w.w.ClipboardEnded()
 		return
 	}
-	if w.clipboard.Get("writeText").IsUndefined() {
-		return
-	}
-	w.clipboard.Call("writeText", string(c.data))
+	w.w.readClipboardText(c, func(text string) {
+		w.clipboard.Call("writeText", text)
+	})
 }
 
 func (w *window) Configure(options []Option) {
@@ -941,8 +940,6 @@ func (w *window) SetCursor(cursor pointer.Cursor) {
 	style := w.cnv.Get("style")
 	style.Set("cursor", webCursor[cursor])
 }
-
-func (w *window) SetFileDropEnabled(enabled bool) {}
 
 func (w *window) ShowTextInput(show bool) {
 	// Run in a goroutine to avoid a deadlock if the

@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -22,6 +23,7 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
+	"gioui.org/io/transfer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/text"
@@ -76,8 +78,9 @@ type Window struct {
 		*material.Theme
 		*widget.Decorations
 	}
-	fileDropEnabled bool
-	nocontext       bool
+	dropTypes []string
+	drag      input.TransferOfferEvent
+	nocontext bool
 	// semantic data, lazily evaluated if requested by a backend to speed up
 	// the cases where semantic data is not needed.
 	semantic struct {
@@ -88,8 +91,9 @@ type Window struct {
 		tree     []input.SemanticNode
 		ids      map[input.SemanticID]input.SemanticNode
 	}
-	imeState editorState
-	driver   driver
+	imeState    editorState
+	driver      driver
+	eventSource driver
 	// gpuErr tracks the GPU error that is to be reported when
 	// the window is closed.
 	gpuErr error
@@ -121,7 +125,8 @@ type eventSummary struct {
 }
 
 type callbacks struct {
-	w *Window
+	w         *Window
+	clipboard *textClipboardWriter
 }
 
 func decoHeightOpt(h unit.Dp) Option {
@@ -232,12 +237,19 @@ func (w *Window) frame(frame *op.Ops, viewport image.Point) error {
 
 func (w *Window) processFrame(frame *op.Ops, ack chan<- struct{}) {
 	w.coalesced.framePending = false
+	if w.coalesced.destroy != nil {
+		if ack != nil {
+			ack <- struct{}{}
+		}
+		return
+	}
 	wrapper := &w.decorations.Ops
 	off := op.Offset(w.lastFrame.off).Push(wrapper)
 	ops.AddCall(&wrapper.Internal, &frame.Internal, ops.PC{}, ops.PCFor(&frame.Internal))
 	off.Pop()
 	w.lastFrame.deco.Add(wrapper)
 	if err := w.validateAndProcess(w.lastFrame.size, w.lastFrame.sync, wrapper, ack); err != nil {
+		w.queue.DiscardTransfers()
 		w.destroyGPU()
 		w.gpuErr = err
 		w.driver.Perform(system.ActionClose)
@@ -253,10 +265,7 @@ func (w *Window) updateState() {
 	}
 	w.semantic.uptodate = false
 	q := &w.queue
-	if accept := q.AcceptsTransfer("text/uri-list"); accept != w.fileDropEnabled {
-		w.fileDropEnabled = accept
-		w.driver.SetFileDropEnabled(accept)
-	}
+	w.updateDropTypes()
 	switch q.TextInputState() {
 	case input.TextInputOpen:
 		w.driver.ShowTextInput(true)
@@ -266,12 +275,8 @@ func (w *Window) updateState() {
 	if hint, ok := q.TextInputHint(); ok {
 		w.driver.SetInputHint(hint)
 	}
-	if mime, txt, ok := q.WriteClipboard(); ok {
-		w.driver.WriteClipboard(clipboardContent{
-			mime:      mime,
-			data:      txt,
-			sensitive: q.ClipboardSensitive(),
-		})
+	if write, ok := q.WriteClipboard(); ok {
+		w.driver.WriteClipboard(write)
 	}
 	if q.ClipboardRequested() {
 		w.driver.ReadClipboard()
@@ -414,13 +419,34 @@ func (c *callbacks) SetDriver(d driver) {
 	c.w.invMu.Lock()
 	defer c.w.invMu.Unlock()
 	c.w.driver = d
+	c.w.eventSource = d
 }
 
 func (c *callbacks) ProcessFrame(frame *op.Ops, ack chan<- struct{}) {
 	c.w.processFrame(frame, ack)
 }
 
+func (c *callbacks) beginDrag(id pointer.ID) (event.Tag, []string) {
+	return c.w.queue.BeginDrag(id)
+}
+
+func (c *callbacks) DragEnded() {
+	if c.w.queue.EndDrag() && c.w.driver != nil {
+		c.Invalidate()
+	}
+}
+
+func (c *callbacks) ClipboardEnded() {
+	c.clipboard = nil
+	if c.w.queue.EndClipboard() && c.w.driver != nil {
+		c.Invalidate()
+	}
+}
+
 func (c *callbacks) ProcessEvent(e event.Event) bool {
+	if _, destroyed := e.(DestroyEvent); destroyed {
+		c.clipboard = nil
+	}
 	return c.w.processEvent(e)
 }
 
@@ -521,6 +547,59 @@ func (c *callbacks) ActionAt(p f32.Point) (system.Action, bool) {
 	return c.w.queue.ActionAt(p)
 }
 
+func (w *Window) updateDropTypes() {
+	if len(w.drag.Types) != 0 && runtime.GOOS != "windows" {
+		return
+	}
+	types := w.queue.TransferTargetTypes()
+	if slices.Equal(types, w.dropTypes) || len(types) == 0 && len(w.drag.Types) != 0 {
+		return
+	}
+	w.dropTypes = types
+	if len(types) == 0 {
+		w.queue.Queue(transfer.CancelEvent{})
+	}
+	w.driver.SetDropTypes(types)
+}
+
+func (c *callbacks) UpdateDrag(offered []string, pos f32.Point) bool {
+	if len(offered) == 0 {
+		return c.CancelDrag()
+	}
+	if pos == c.w.drag.Position && slices.Equal(offered, c.w.drag.Types) {
+		return false
+	}
+	c.w.drag = input.TransferOfferEvent{Types: offered, Position: pos}
+	return c.ProcessEvent(c.w.drag)
+}
+
+func (c *callbacks) CancelDrag() bool {
+	if len(c.w.drag.Types) == 0 {
+		return false
+	}
+	c.w.drag = input.TransferOfferEvent{}
+	changed := c.ProcessEvent(transfer.CancelEvent{})
+	c.w.updateDropTypes()
+	return changed
+}
+
+func (c *callbacks) DragMime() string {
+	drag := c.w.drag
+	if len(drag.Types) == 0 {
+		return ""
+	}
+	types := c.w.queue.DropTypesAt(drag.Position)
+	for _, mime := range drag.Types {
+		if mime == "" {
+			continue
+		}
+		if _, ok := slices.BinarySearch(types, mime); ok {
+			return mime
+		}
+	}
+	return ""
+}
+
 func (w *Window) destroyGPU() {
 	if w.gpu != nil {
 		w.ctx.Lock()
@@ -578,7 +657,11 @@ func (c *callbacks) Invalidate() {
 }
 
 func (c *callbacks) nextEvent() (event.Event, bool) {
-	return c.w.nextEvent()
+	evt, ok := c.w.nextEvent()
+	if !ok && c.clipboard != nil {
+		c.finishClipboardWrite()
+	}
+	return evt, ok
 }
 
 func (w *Window) nextEvent() (event.Event, bool) {
@@ -635,6 +718,7 @@ func (w *Window) processEvent(e event.Event) bool {
 		w.hasNextFrame = false
 		e2.Frame = w.driver.Frame
 		e2.Source = w.queue.Source()
+		e2.Invalidate = w.Invalidate
 		// Prepare the decorations and update the frame insets.
 		viewport := image.Rectangle{
 			Min: image.Point{
@@ -662,6 +746,9 @@ func (w *Window) processEvent(e event.Event) bool {
 		e2.Size = e2.Size.Sub(offset)
 		w.coalesced.frame = &e2
 	case DestroyEvent:
+		w.coalesced.framePending = false
+		w.drag = input.TransferOfferEvent{}
+		w.queue.CloseTransfers()
 		if w.gpuErr != nil {
 			e2.Err = w.gpuErr
 		}
@@ -704,6 +791,9 @@ func (w *Window) processEvent(e event.Event) bool {
 		}
 		return handled
 	case event.Event:
+		if _, ok := e2.(input.TransferDropEvent); ok {
+			w.drag = input.TransferOfferEvent{}
+		}
 		focusDir := key.FocusDirection(-1)
 		if e, ok := e2.(key.Event); ok && e.State == key.Press {
 			isMobile := runtime.GOOS == "ios" || runtime.GOOS == "android"
@@ -746,17 +836,21 @@ func (w *Window) processEvent(e event.Event) bool {
 // [FrameEvent], or until [Invalidate] is called. The window is created
 // and shown the first time Event is called.
 func (w *Window) Event() event.Event {
-	if w.driver == nil {
+	if w.eventSource == nil {
 		w.init()
 	}
-	if w.driver == nil {
+	if w.eventSource == nil {
 		e, ok := w.nextEvent()
 		if !ok {
 			panic("window initialization failed without a DestroyEvent")
 		}
 		return e
 	}
-	return w.driver.Event()
+	evt := w.eventSource.Event()
+	if _, destroyed := evt.(DestroyEvent); destroyed {
+		w.eventSource = nil
+	}
+	return evt
 }
 
 func (w *Window) init() {
@@ -793,7 +887,7 @@ func (w *Window) init() {
 	w.decorations.height = decoHeight
 	w.imeState.compose = key.Range{Start: -1, End: -1}
 	w.semantic.ids = make(map[input.SemanticID]input.SemanticNode)
-	newWindow(&callbacks{w}, options)
+	newWindow(&callbacks{w: w}, options)
 	for _, acts := range w.initialActions {
 		w.Perform(acts)
 	}
