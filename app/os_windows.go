@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 	"image"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"os"
@@ -33,7 +34,6 @@ import (
 	"gioui.org/app/internal/windows"
 	"gioui.org/op"
 	"gioui.org/unit"
-	gowindows "golang.org/x/sys/windows"
 
 	"gioui.org/f32"
 	"gioui.org/io/clipboard"
@@ -42,6 +42,7 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
+	"gioui.org/io/transfer"
 )
 
 type Win32ViewEvent struct {
@@ -70,11 +71,16 @@ type window struct {
 	// the WM_CHAR with its second half arrives.
 	highSurrogate rune
 
-	// Clipboard work waiting for another program to close the clipboard.
+	// Clipboard work waiting for another program to close the clipboard,
+	// plus delayed-rendering ownership state.
 	clipboard struct {
-		read  bool
-		write *clipboard.WriteCmd
-		tries int
+		read         bool
+		write        *clipboard.WriteCmd
+		owner        event.Tag
+		formats      map[uint32]string
+		tries        int
+		mu           sync.Mutex
+		pendingReads []clipboardReadReq
 	}
 
 	borderSize image.Point
@@ -84,7 +90,10 @@ type window struct {
 	loop      *eventLoop
 }
 
-const _WM_WAKEUP = windows.WM_USER + iota
+const (
+	_WM_WAKEUP = windows.WM_USER + iota
+	_WM_CLIPBOARD_READ
+)
 
 // UTF-16 surrogate ranges, from unicode/utf16.
 const (
@@ -401,16 +410,26 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 		w.scrollEvent(wParam, lParam, true, getModifiers())
 	case windows.WM_DESTROY:
 		w.SetDropTypes(nil)
+		w.clipboard.owner = nil
+		w.clipboard.formats = nil
+		w.clipboard.mu.Lock()
+		pendingReads := w.clipboard.pendingReads
+		w.clipboard.pendingReads = nil
+		w.hwnd = 0
+		w.clipboard.mu.Unlock()
+		closeErr := errors.New("app: window closed")
+		for _, req := range pendingReads {
+			req.drop.deliver(nil, closeErr)
+		}
 		w.ProcessEvent(Win32ViewEvent{})
 		w.ProcessEvent(DestroyEvent{})
 		w.w = nil
 		if w.hdc != 0 {
 			// ReleaseDC has no effect on this window's CS_OWNDC device context.
-			windows.ReleaseDC(w.hwnd, w.hdc)
+			windows.ReleaseDC(hwnd, w.hdc)
 			w.hdc = 0
 		}
 		// The system destroys the HWND for us.
-		w.hwnd = 0
 		windows.PostQuitMessage(0)
 		return 0
 	case windows.WM_NCCALCSIZE:
@@ -476,12 +495,30 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 	case _WM_WAKEUP:
 		w.loop.Wakeup()
 		w.loop.FlushEvents()
+	case _WM_CLIPBOARD_READ:
+		w.flushClipboard()
+		return 0
 	case windows.WM_TIMER:
 		if wParam == clipboardTimer {
 			windows.KillTimer(w.hwnd, clipboardTimer)
 			w.flushClipboard()
 			return 0
 		}
+	case windows.WM_RENDERFORMAT:
+		w.renderClipboardFormat(uint32(wParam))
+		return 0
+	case windows.WM_RENDERALLFORMATS:
+		w.renderAllClipboardFormats()
+		return 0
+	case windows.WM_DESTROYCLIPBOARD:
+		if w.clipboard.owner != nil {
+			w.clipboard.owner = nil
+			w.clipboard.formats = nil
+			if w.clipboard.write == nil && w.w != nil {
+				w.w.ClipboardEnded()
+			}
+		}
+		return 0
 	case windows.WM_IME_STARTCOMPOSITION:
 		imc := windows.ImmGetContext(w.hwnd)
 		if imc == 0 {
@@ -683,26 +720,30 @@ func readDragMedium(obj *windows.DataObject, format windows.FormatEtc) (io.ReadC
 	if medium.Tymed != windows.TYMED_HGLOBAL || medium.Handle == 0 {
 		return nil, errors.New("app: invalid drag medium")
 	}
-	if format.Format == windows.CF_HDROP {
-		paths := dragQueryFiles(medium.Handle)
+	return readTransferData(medium.Handle, format.Format)
+}
+
+func readTransferData(handle syscall.Handle, format uint16) (io.ReadCloser, error) {
+	if format == windows.CF_HDROP {
+		paths := dragQueryFiles(handle)
 		if len(paths) != 0 {
 			return fileDropReader(paths), nil
 		}
-		return nil, errors.New("app: no files in drop")
+		return nil, errors.New("app: no files in transfer")
 	}
-	si := int(windows.GlobalSize(medium.Handle))
+	si := int(windows.GlobalSize(handle))
 	if si < 0 {
-		return nil, errors.New("app: drag buffer too large")
+		return nil, errors.New("app: transfer buffer too large")
 	}
-	mem, err := windows.GlobalLock(medium.Handle)
+	mem, err := windows.GlobalLock(handle)
 	if err != nil {
 		return nil, err
 	}
 	// ReleaseStgMedium may call an apartment-bound IUnknown, so copy the data
 	// and release the medium on the window thread.
 	buf := slices.Clone(unsafe.Slice((*byte)(mem), si))
-	windows.GlobalUnlock(medium.Handle)
-	if format.Format == windows.CF_UNICODETEXT {
+	windows.GlobalUnlock(handle)
+	if format == windows.CF_UNICODETEXT {
 		for i := 0; i+1 < len(buf); i += 2 {
 			if buf[i] == 0 && buf[i+1] == 0 {
 				buf = buf[:i]
@@ -714,18 +755,18 @@ func readDragMedium(obj *windows.DataObject, format windows.FormatEtc) (io.ReadC
 		}
 	} else {
 		if len(buf) < 8 || binary.LittleEndian.Uint64(buf) > uint64(len(buf)-8) {
-			return nil, errors.New("app: invalid drag buffer length")
+			return nil, errors.New("app: invalid transfer buffer length")
 		}
 		buf = buf[8 : 8+binary.LittleEndian.Uint64(buf)]
 	}
 	var reader io.Reader = bytes.NewReader(buf)
-	if format.Format == windows.CF_UNICODETEXT {
+	if format == windows.CF_UNICODETEXT {
 		reader = dragUTF16.NewDecoder().Reader(reader)
 	}
 	return io.NopCloser(reader), nil
 }
 
-func (w *window) readDragData(tag event.Tag, format uint16, mime string) syscall.Handle {
+func (w *window) requestTransferData(tag event.Tag, format uint16, mime string) syscall.Handle {
 	callbacks := w.w
 	if callbacks == nil || w.loop.delivering {
 		return 0
@@ -764,7 +805,7 @@ func (w *window) runDrag(tag event.Tag, types []string) {
 		}
 	}
 	obj := windows.NewDragData(formats, func(format uint16) syscall.Handle {
-		return w.readDragData(tag, format, mimes[format])
+		return w.requestTransferData(tag, format, mimes[format])
 	})
 	obj.SHDoDragDrop(w.hwnd)
 }
@@ -1374,49 +1415,122 @@ func (w *window) ReadClipboard() {
 	w.flushClipboard()
 }
 
-func (w *window) readClipboard() (string, error) {
-	mem, err := windows.GetClipboardData(windows.CF_UNICODETEXT)
-	if err != nil {
-		return "", err
-	}
-	ptr, err := windows.GlobalLock(mem)
-	if err != nil {
-		return "", err
-	}
-	defer windows.GlobalUnlock(mem)
-	return gowindows.UTF16PtrToString((*uint16)(unsafe.Pointer(ptr))), nil
-}
-
 const clipboardTimer = 1
 
 // flushClipboard does the pending clipboard work. While another program has
 // the clipboard open, it retries with backoff for a few seconds.
 func (w *window) flushClipboard() {
-	if !w.clipboard.read && w.clipboard.write == nil {
+	w.clipboard.mu.Lock()
+	hasPendingReads := !w.loop.delivering && len(w.clipboard.pendingReads) > 0
+	w.clipboard.mu.Unlock()
+	if !w.clipboard.read && w.clipboard.write == nil && !hasPendingReads {
 		return
 	}
 	err := windows.OpenClipboard(w.hwnd)
 	if err != nil && w.clipboard.tries < 7 {
 		w.clipboard.tries++
-		windows.SetTimer(w.hwnd, clipboardTimer, 10<<w.clipboard.tries, 0)
-		return
+		if windows.SetTimer(w.hwnd, clipboardTimer, 10<<w.clipboard.tries, 0) == nil {
+			return
+		}
 	}
 	w.clipboard.tries = 0
-	var content string
-	if err == nil {
-		if c := w.clipboard.write; c != nil {
-			w.writeClipboard(c.Text, c.Sensitive)
-		}
-		if w.clipboard.read {
-			content, _ = w.readClipboard()
-		}
-		windows.CloseClipboard()
-	}
+	write := w.clipboard.write
+	read := w.clipboard.read
 	w.clipboard.write = nil
-	if w.clipboard.read {
-		w.clipboard.read = false
-		w.ProcessEvent(clipboardEvent(content))
+	w.clipboard.read = false
+	var pendingReads []clipboardReadReq
+	if !w.loop.delivering {
+		w.clipboard.mu.Lock()
+		pendingReads = w.clipboard.pendingReads
+		w.clipboard.pendingReads = nil
+		w.clipboard.mu.Unlock()
 	}
+	var formats map[string]uint32
+	if err == nil {
+		if write != nil && !w.takeClipboard(*write) {
+			w.w.ClipboardEnded()
+		}
+		if read {
+			formats = w.enumClipboardFormats()
+		}
+		w.fulfillClipboardReads(pendingReads, nil)
+		windows.CloseClipboard()
+	} else {
+		if write != nil {
+			w.clipboard.owner = nil
+			w.clipboard.formats = nil
+			w.w.ClipboardEnded()
+		}
+		w.fulfillClipboardReads(pendingReads, err)
+	}
+	if read {
+		w.deliverClipboardRead(formats)
+	}
+}
+
+func (w *window) fulfillClipboardReads(requests []clipboardReadReq, openErr error) {
+	for _, req := range requests {
+		if openErr != nil {
+			req.drop.deliver(nil, openErr)
+			continue
+		}
+		handle, err := windows.GetClipboardData(req.format)
+		if err != nil {
+			req.drop.deliver(nil, err)
+			continue
+		}
+		req.drop.deliver(readTransferData(handle, uint16(req.format)))
+	}
+}
+
+func (w *window) enumClipboardFormats() map[string]uint32 {
+	formats := make(map[string]uint32)
+	for format := windows.EnumClipboardFormats(0); format != 0; format = windows.EnumClipboardFormats(format) {
+		switch format {
+		case windows.CF_UNICODETEXT:
+			formats[textMimeType] = format
+		case windows.CF_HDROP:
+			formats[fileDropType] = format
+		default:
+			name := windows.GetClipboardFormatName(uint16(format))
+			if mime, ok := strings.CutPrefix(name, dragFormatPrefix); ok && mime != "" {
+				formats[mime] = format
+			}
+		}
+	}
+	return formats
+}
+
+type clipboardReadReq struct {
+	format uint32
+	drop   *dropReader
+}
+
+func (w *window) deliverClipboardRead(formats map[string]uint32) {
+	w.ProcessEvent(transfer.TargetEvent{
+		Method: transfer.Clipboard,
+		Types:  slices.Sorted(maps.Keys(formats)),
+		Open: func(mime string) io.ReadCloser {
+			format, ok := formats[mime]
+			if !ok {
+				return nil
+			}
+			drop := &dropReader{ready: make(chan io.ReadCloser, 1)}
+			w.clipboard.mu.Lock()
+			defer w.clipboard.mu.Unlock()
+			if w.hwnd == 0 {
+				drop.deliver(nil, errors.New("app: window closed"))
+			} else if err := windows.PostMessage(w.hwnd, _WM_CLIPBOARD_READ, 0, 0); err != nil {
+				drop.deliver(nil, err)
+			} else {
+				w.clipboard.pendingReads = append(w.clipboard.pendingReads, clipboardReadReq{
+					format: format,
+					drop:   drop,
+				})
+			}
+			return drop
+		},
+	})
 }
 
 func (w *window) Configure(options []Option) {
@@ -1521,21 +1635,19 @@ func (w *window) Configure(options []Option) {
 }
 
 func (w *window) WriteClipboard(c clipboard.WriteCmd) {
-	w.w.readClipboardText(c, func(text string) {
-		w.clipboard.write = &clipboard.WriteCmd{Text: text, Sensitive: c.Sensitive}
-		w.flushClipboard()
-	})
+	w.clipboard.write = &c
+	w.flushClipboard()
 }
 
-func (w *window) writeClipboard(s string, sensitive bool) error {
+func (w *window) takeClipboard(c clipboard.WriteCmd) bool {
+	// Clear owner before EmptyClipboard so WM_DESTROYCLIPBOARD does not
+	// cancel the new Router owner.
+	w.clipboard.owner = nil
+	w.clipboard.formats = nil
 	if err := windows.EmptyClipboard(); err != nil {
-		return err
+		return false
 	}
-	u16, err := gowindows.UTF16FromString(s)
-	if err != nil {
-		return err
-	}
-	if sensitive {
+	if c.Sensitive {
 		// These registered formats with the DWORD 0 keep the content out of
 		// clipboard monitors, the clipboard history (Win+V) and the cloud
 		// clipboard. They are set before the content itself. A format that
@@ -1554,9 +1666,57 @@ func (w *window) writeClipboard(s string, sensitive bool) error {
 			setClipboardData(format, unsafe.Slice((*byte)(unsafe.Pointer(&v)), unsafe.Sizeof(v)))
 		}
 	}
-	n := len(u16) * int(unsafe.Sizeof(u16[0]))
-	text := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(u16))), n)
-	return setClipboardData(windows.CF_UNICODETEXT, text)
+	registered := make(map[uint32]string)
+	for _, mime := range c.Types {
+		for _, format := range dragFormats(mime) {
+			id := uint32(format.Format)
+			if _, exists := registered[id]; exists {
+				break
+			}
+			if windows.SetClipboardData(id, 0) == nil {
+				registered[id] = mime
+				break
+			}
+		}
+	}
+	if len(registered) == 0 {
+		return false
+	}
+	w.clipboard.owner = c.Tag
+	w.clipboard.formats = registered
+	return true
+}
+
+func (w *window) renderClipboardFormat(format uint32) {
+	mime, ok := w.clipboard.formats[format]
+	if !ok {
+		return
+	}
+	handle := w.requestTransferData(w.clipboard.owner, uint16(format), mime)
+	if handle == 0 {
+		return
+	}
+	if err := windows.SetClipboardData(format, handle); err != nil {
+		windows.GlobalFree(handle)
+		return
+	}
+	delete(w.clipboard.formats, format)
+}
+
+func (w *window) renderAllClipboardFormats() {
+	if w.loop.delivering || len(w.clipboard.formats) == 0 {
+		return
+	}
+	if err := windows.OpenClipboard(w.hwnd); err != nil {
+		return
+	}
+	defer windows.CloseClipboard()
+	if windows.GetClipboardOwner() != w.hwnd {
+		return
+	}
+	for format := range w.clipboard.formats {
+		w.renderClipboardFormat(format)
+	}
 }
 
 // setClipboardData puts a copy of data on the open clipboard in format.

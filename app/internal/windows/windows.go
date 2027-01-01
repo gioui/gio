@@ -442,6 +442,9 @@ const (
 	WM_CREATE                = 0x0001
 	WM_DPICHANGED            = 0x02E0
 	WM_DESTROY               = 0x0002
+	WM_RENDERFORMAT          = 0x0305
+	WM_RENDERALLFORMATS      = 0x0306
+	WM_DESTROYCLIPBOARD      = 0x0307
 	WM_ERASEBKGND            = 0x0014
 	WM_GETMINMAXINFO         = 0x0024
 	WM_IME_COMPOSITION       = 0x010F
@@ -545,6 +548,7 @@ var (
 	_GlobalFree       = kernel32.NewProc("GlobalFree")
 	_GlobalLock       = kernel32.NewProc("GlobalLock")
 	_GlobalUnlock     = kernel32.NewProc("GlobalUnlock")
+	_SetLastError     = kernel32.NewProc("SetLastError")
 
 	user32                        = syscall.NewLazySystemDLL("user32.dll")
 	_AdjustWindowRectExForDpi     = user32.NewProc("AdjustWindowRectExForDpi")
@@ -556,10 +560,12 @@ var (
 	_DispatchMessage              = user32.NewProc("DispatchMessageW")
 	_FindWindow                   = user32.NewProc("FindWindowW")
 	_EmptyClipboard               = user32.NewProc("EmptyClipboard")
+	_EnumClipboardFormats         = user32.NewProc("EnumClipboardFormats")
 	_EnableMouseInPointer         = user32.NewProc("EnableMouseInPointer")
 	_GetWindowRect                = user32.NewProc("GetWindowRect")
 	_GetClientRect                = user32.NewProc("GetClientRect")
 	_GetClipboardData             = user32.NewProc("GetClipboardData")
+	_GetClipboardOwner            = user32.NewProc("GetClipboardOwner")
 	_GetDC                        = user32.NewProc("GetDC")
 	_GetDpiForWindow              = user32.NewProc("GetDpiForWindow")
 	_GetKeyState                  = user32.NewProc("GetKeyState")
@@ -1147,6 +1153,11 @@ func GetClientRect(hwnd syscall.Handle) Rect {
 	return r
 }
 
+func GetClipboardOwner() syscall.Handle {
+	owner, _, _ := _GetClipboardOwner.Call()
+	return syscall.Handle(owner)
+}
+
 func GetClipboardData(format uint32) (syscall.Handle, error) {
 	r, _, err := _GetClipboardData.Call(uintptr(format))
 	if r == 0 {
@@ -1496,11 +1507,21 @@ func SetThreadDpiAwarenessContext() {
 }
 
 func SetClipboardData(format uint32, mem syscall.Handle) error {
+	if mem == 0 {
+		// Delayed rendering returns NULL on success too; clear LastError
+		// first so GetLastError distinguishes failure from success.
+		_SetLastError.Call(0)
+	}
 	r, _, err := _SetClipboardData.Call(uintptr(format), uintptr(mem))
-	if r == 0 {
+	if r == 0 && (mem != 0 || err != syscall.ERROR_SUCCESS) {
 		return fmt.Errorf("SetClipboardData: %v", err)
 	}
 	return nil
+}
+
+func EnumClipboardFormats(format uint32) uint32 {
+	r, _, _ := _EnumClipboardFormats.Call(uintptr(format))
+	return uint32(r)
 }
 
 func SetCursor(h syscall.Handle) {
