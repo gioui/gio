@@ -34,6 +34,10 @@ public final class Gio {
 			if (jniLoaded) {
 				return;
 			}
+			Context ctx = appCtx.getApplicationContext();
+			if (ctx != null) {
+				appCtx = ctx;
+			}
 			String dataDir = appCtx.getFilesDir().getAbsolutePath();
 			byte[] dataDirUTF8;
 			try {
@@ -44,9 +48,8 @@ public final class Gio {
 			System.loadLibrary("gio");
 			runGoMain(dataDirUTF8, appCtx);
 			jniLoaded = true;
-			Context ctx = appCtx.getApplicationContext();
-			if (ctx instanceof Application) {
-				((Application)ctx).registerActivityLifecycleCallbacks(new BackgroundCallbacks());
+			if (appCtx instanceof Application) {
+				((Application)appCtx).registerActivityLifecycleCallbacks(new BackgroundCallbacks());
 			}
 		}
 	}
