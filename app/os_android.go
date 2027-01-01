@@ -515,14 +515,17 @@ func Java_org_gioui_GioView_onCreateView(env *C.JNIEnv, class C.jclass, view C.j
 		cnf.apply(unit.Metric{}, wopts.options)
 		windows[wopts.window] = w
 		mainWindow.windows <- struct{}{}
-	} else {
-		// The view was re-created for an existing window, for example
-		// when Android re-creates the activity after a configuration
-		// change. newWindow is not waiting for this view.
-		cnf = w.config
 	}
 	if w.view != 0 {
 		w.detach(env)
+	}
+	if ok {
+		// The view was re-created for an existing window, for example
+		// when Android re-creates the activity after a configuration
+		// change. Reset non-size fields so setConfig re-applies window
+		// options to the new view without emitting a zero-size ConfigEvent.
+		cnf = w.config
+		w.config = Config{Size: w.config.Size}
 	}
 	w.view = view
 	w.visible = false
