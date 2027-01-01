@@ -329,6 +329,9 @@ func (p *pointerFilter) Matches(e event.Event) bool {
 	case *pendingDrop:
 		return e.Open != nil && p.acceptsAny(e.types)
 	case transfer.TargetEvent:
+		if e.Method == transfer.Clipboard && len(e.Types) == 0 {
+			return len(p.targetMimes) > 0
+		}
 		return p.acceptsAny(e.Types)
 	}
 	return false

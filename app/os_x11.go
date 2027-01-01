@@ -753,24 +753,21 @@ func (h *x11EventHandler) handleEvents() bool {
 			// redraw will be done by a later expose event
 		case C.SelectionNotify:
 			cevt := (*C.XSelectionEvent)(unsafe.Pointer(xev))
-			prop := w.atoms.clipboardContent
-			if cevt.property != prop {
-				break
-			}
 			if cevt.selection != w.atoms.clipboard {
 				break
 			}
 			var text C.XTextProperty
-			if st := C.XGetTextProperty(w.x, w.xw, &text, prop); st == 0 {
-				// Failed; ignore.
+			if cevt.property != w.atoms.clipboardContent || C.XGetTextProperty(w.x, w.xw, &text, cevt.property) == 0 {
+				w.ProcessEvent(emptyClipboardEvent())
 				break
 			}
-			if text.format != 8 || text.encoding != w.atoms.utf8string {
-				// Ignore non-utf-8 encoded strings.
-				break
+			if text.format == 8 && text.encoding == w.atoms.utf8string {
+				str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
+				w.ProcessEvent(clipboardEvent(str))
+			} else {
+				w.ProcessEvent(emptyClipboardEvent())
 			}
-			str := C.GoStringN((*C.char)(unsafe.Pointer(text.value)), C.int(text.nitems))
-			w.ProcessEvent(clipboardEvent(str))
+			C.XFree(unsafe.Pointer(text.value))
 		case C.SelectionRequest:
 			cevt := (*C.XSelectionRequestEvent)(unsafe.Pointer(xev))
 			// reply tells the requestor that the data is in property, or,

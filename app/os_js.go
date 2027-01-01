@@ -45,6 +45,7 @@ type window struct {
 	w                     *callbacks
 	redraw                js.Func
 	clipboardCallback     js.Func
+	clipboardFailed       js.Func
 	requestAnimationFrame js.Value
 	browserHistory        js.Value
 	visualViewport        js.Value
@@ -100,8 +101,11 @@ func newWindow(win *callbacks, options []Option) {
 		return nil
 	})
 	w.clipboardCallback = w.funcOf(func(this js.Value, args []js.Value) interface{} {
-		content := args[0].String()
-		w.processEvent(clipboardEvent(content))
+		w.processEvent(clipboardEvent(args[0].String()))
+		return nil
+	})
+	w.clipboardFailed = w.funcOf(func(js.Value, []js.Value) interface{} {
+		w.processEvent(emptyClipboardEvent())
 		return nil
 	})
 	w.addEventListeners()
@@ -490,7 +494,7 @@ func (w *window) addEventListeners() {
 		return nil
 	})
 	w.addEventListener(w.tarea, "paste", func(this js.Value, args []js.Value) interface{} {
-		if w.clipboard.IsUndefined() {
+		if !w.clipboard.Truthy() || !w.clipboard.Get("readText").Truthy() {
 			return nil
 		}
 		// Prevents duplicated-paste, since "paste" is already handled through Clipboard API.
@@ -853,12 +857,11 @@ func (w *window) SetAnimating(anim bool) {
 }
 
 func (w *window) ReadClipboard() {
-	if w.clipboard.IsUndefined() {
+	if !w.clipboard.Truthy() || !w.clipboard.Get("readText").Truthy() {
+		w.processEvent(emptyClipboardEvent())
 		return
 	}
-	if w.clipboard.Get("readText").Truthy() {
-		w.clipboard.Call("readText").Call("then", w.clipboardCallback)
-	}
+	w.clipboard.Call("readText").Call("then", w.clipboardCallback, w.clipboardFailed)
 }
 
 func (w *window) SetDropTypes([]string) {}

@@ -293,6 +293,10 @@ func onTouch(h C.uintptr_t, last C.int, touchRef C.CFTypeRef, phase C.NSInteger,
 
 func (w *window) ReadClipboard() {
 	cstr := C.readClipboard()
+	if cstr == 0 {
+		w.ProcessEvent(emptyClipboardEvent())
+		return
+	}
 	defer C.CFRelease(cstr)
 	content := nsstringToString(cstr)
 	w.ProcessEvent(clipboardEvent(content))

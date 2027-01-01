@@ -1417,11 +1417,11 @@ func (w *window) ReadClipboard() {
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		c, err := callStaticObjectMethod(env, android.gioCls, android.mreadClipboard,
 			jvalue(android.appCtx))
-		if err != nil {
+		if err != nil || c == 0 {
+			w.processEvent(emptyClipboardEvent())
 			return
 		}
-		content := goString(env, C.jstring(c))
-		w.processEvent(clipboardEvent(content))
+		w.processEvent(clipboardEvent(goString(env, C.jstring(c))))
 	})
 }
 
