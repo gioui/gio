@@ -14,9 +14,28 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 @interface GioWindowDelegate : NSObject<NSWindowDelegate>
 @end
 
+@interface GioClipboardProvider : NSObject<NSPasteboardItemDataProvider>
+@property uintptr_t handle;
+@end
+
+@implementation GioClipboardProvider
+- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+	if (!self.handle) return;
+	NSData *data = CFBridgingRelease(gio_readClipboardData(self.handle, (__bridge CFTypeRef)type));
+	if (data) [item setData:data forType:type];
+}
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard {
+	if (!self.handle) return;
+	uintptr_t h = self.handle;
+	self.handle = 0;
+	gio_onClipboardEnded(h);
+}
+@end
+
 @interface GioView : NSView <CALayerDelegate,NSTextInputClient,NSDraggingDestination,NSDraggingSource,NSPasteboardItemDataProvider>
 @property uintptr_t handle;
 @property BOOL presentWithTrans;
+@property (strong) GioClipboardProvider *clipboardProvider;
 @end
 
 static NSString *const mimePrefix = @"org.gioui.mime.";
@@ -53,6 +72,70 @@ void gio_setDropTypes(CFTypeRef viewRef, CFTypeRef typesRef) {
 CFTypeRef gio_pasteboardType(CFTypeRef mimeRef) {
 	@autoreleasepool {
 		return (__bridge_retained CFTypeRef)pasteboardType((__bridge NSString *)mimeRef);
+	}
+}
+
+CFTypeRef gio_generalPasteboard(void) {
+	return (__bridge CFTypeRef)NSPasteboard.generalPasteboard;
+}
+
+CFTypeRef gio_clipboardTypes(CFTypeRef pasteboard) {
+	@autoreleasepool {
+		NSPasteboard *pboard = (__bridge NSPasteboard *)pasteboard;
+		NSMutableArray *offered = [NSMutableArray array];
+		for (NSPasteboardType type in pboard.types) {
+			NSString *mime = pasteboardMIME(type);
+			if (mime.length && ![offered containsObject:mime]) [offered addObject:mime];
+		}
+		return (__bridge_retained CFTypeRef)offered;
+	}
+}
+
+int gio_writeClipboard(CFTypeRef viewRef, CFTypeRef typesRef, int sensitive) {
+	@autoreleasepool {
+		GioView *view = (__bridge GioView *)viewRef;
+		NSPasteboard *pboard = NSPasteboard.generalPasteboard;
+		// Clear the previous provider before clearContents so replacing
+		// ownership does not cancel the new Router owner.
+		view.clipboardProvider.handle = 0;
+		view.clipboardProvider = nil;
+		GioClipboardProvider *provider = [GioClipboardProvider new];
+		provider.handle = view.handle;
+		view.clipboardProvider = provider;
+		NSPasteboardItem *item = [NSPasteboardItem new];
+		// The marker types of the nspasteboard.org convention, with empty
+		// data, tell clipboard managers to keep no history of sensitive
+		// content. They are set before the content itself.
+		if (sensitive) {
+			[item setData:[NSData data] forType:@"org.nspasteboard.ConcealedType"];
+			[item setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
+		}
+		[item setDataProvider:provider forTypes:(__bridge NSArray *)typesRef];
+		[pboard clearContents];
+		if (![pboard writeObjects:@[item]]) {
+			provider.handle = 0;
+			view.clipboardProvider = nil;
+			return 0;
+		}
+		return 1;
+	}
+}
+
+void gio_clearClipboardProvider(CFTypeRef viewRef) {
+	@autoreleasepool {
+		GioView *view = (__bridge GioView *)viewRef;
+		view.clipboardProvider.handle = 0;
+		view.clipboardProvider = nil;
+		view.handle = 0;
+	}
+}
+
+void gio_wakeupClipboard(CFTypeRef viewRef) {
+	@autoreleasepool {
+		GioView *view = (__bridge GioView *)viewRef;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (view.handle) gio_onClipboardRead(view.handle);
+		});
 	}
 }
 
