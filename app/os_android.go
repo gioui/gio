@@ -515,14 +515,17 @@ func Java_org_gioui_GioView_onCreateView(env *C.JNIEnv, class C.jclass, view C.j
 		cnf.apply(unit.Metric{}, wopts.options)
 		windows[wopts.window] = w
 		mainWindow.windows <- struct{}{}
-	} else {
-		// The view was re-created for an existing window, for example
-		// when Android re-creates the activity after a configuration
-		// change. newWindow is not waiting for this view.
-		cnf = w.config
 	}
 	if w.view != 0 {
 		w.detach(env)
+	}
+	if ok {
+		// The view was re-created for an existing window, for example
+		// when Android re-creates the activity after a configuration
+		// change. Reset non-size fields so setConfig re-applies window
+		// options to the new view without emitting a zero-size ConfigEvent.
+		cnf = w.config
+		w.config = Config{Size: w.config.Size}
 	}
 	w.view = view
 	w.visible = false
@@ -559,15 +562,17 @@ func Java_org_gioui_GioView_onStartView(env *C.JNIEnv, class C.jclass, handle C.
 //export Java_org_gioui_GioView_onSurfaceDestroyed
 func Java_org_gioui_GioView_onSurfaceDestroyed(env *C.JNIEnv, class C.jclass, handle C.jlong) {
 	w := cgo.Handle(handle).Value().(*window)
-	w.win = nil
+	w.releaseWin()
 	w.visible = false
 }
 
 //export Java_org_gioui_GioView_onSurfaceChanged
 func Java_org_gioui_GioView_onSurfaceChanged(env *C.JNIEnv, class C.jclass, handle C.jlong, surf C.jobject) {
 	w := cgo.Handle(handle).Value().(*window)
+	w.releaseWin()
+	w.visible = false
 	w.win = C.ANativeWindow_fromSurface(env, surf)
-	if w.started {
+	if w.started && w.win != nil {
 		w.setVisible(env)
 	}
 }
@@ -587,10 +592,7 @@ func Java_org_gioui_GioView_onConfigurationChanged(env *C.JNIEnv, class C.jclass
 
 //export Java_org_gioui_GioView_onFrameCallback
 func Java_org_gioui_GioView_onFrameCallback(env *C.JNIEnv, class C.jclass, view C.jlong) {
-	w, exist := cgo.Handle(view).Value().(*window)
-	if !exist {
-		return
-	}
+	w := cgo.Handle(view).Value().(*window)
 	w.draw(env, false)
 }
 
@@ -819,12 +821,27 @@ func (w *window) semIDFor(virtID C.jint) input.SemanticID {
 	return input.SemanticID(virtID)
 }
 
+func (w *window) releaseWin() {
+	if w.win != nil {
+		C.ANativeWindow_release(w.win)
+		w.win = nil
+	}
+}
+
 func (w *window) detach(env *C.JNIEnv) {
-	callVoidMethod(env, w.view, gioView.unregister)
+	view := w.view
+	if view == 0 {
+		return
+	}
+	w.view = 0
+	w.visible = false
+	w.started = false
+	w.releaseWin()
+	callVoidMethod(env, view, gioView.unregister)
 	w.processEvent(AndroidViewEvent{})
 	w.handle.Delete()
-	C.jni_DeleteGlobalRef(env, w.view)
-	w.view = 0
+	w.handle = 0
+	C.jni_DeleteGlobalRef(env, view)
 }
 
 func (w *window) setVisible(env *C.JNIEnv) {
@@ -864,7 +881,7 @@ func (w *window) loadConfig(env *C.JNIEnv, class C.jclass) {
 
 func (w *window) SetAnimating(anim bool) {
 	w.animating = anim
-	if anim {
+	if anim && w.view != 0 {
 		runInJVM(javaVM(), func(env *C.JNIEnv) {
 			callVoidMethod(env, w.view, gioView.postFrameCallback)
 		})
@@ -872,7 +889,7 @@ func (w *window) SetAnimating(anim bool) {
 }
 
 func (w *window) draw(env *C.JNIEnv, sync bool) {
-	if !w.visible {
+	if !w.visible || w.win == nil || w.view == 0 {
 		return
 	}
 	size := image.Pt(int(C.ANativeWindow_getWidth(w.win)), int(C.ANativeWindow_getHeight(w.win)))
@@ -1223,6 +1240,9 @@ func Java_org_gioui_GioView_imeToUTF16(env *C.JNIEnv, class C.jclass, handle C.j
 }
 
 func (w *window) EditorStateChanged(old, new editorState) {
+	if w.view == 0 {
+		return
+	}
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		if old.Snippet != new.Snippet {
 			callVoidMethod(env, w.view, gioView.restartInput)
@@ -1247,6 +1267,9 @@ func (w *window) EditorStateChanged(old, new editorState) {
 func (w *window) SetFileDropEnabled(enabled bool) {}
 
 func (w *window) ShowTextInput(show bool) {
+	if w.view == 0 {
+		return
+	}
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		if show {
 			callVoidMethod(env, w.view, gioView.showTextInput)
@@ -1258,6 +1281,9 @@ func (w *window) ShowTextInput(show bool) {
 
 func (w *window) SetInputHint(mode key.InputHint) {
 	w.inputHint = mode
+	if w.view == 0 {
+		return
+	}
 
 	// Constants defined at https://developer.android.com/reference/android/text/InputType.
 	const (
@@ -1449,23 +1475,33 @@ func (w *window) setConfig(env *C.JNIEnv, cnf Config) {
 
 	if prev.Orientation != cnf.Orientation {
 		w.config.Orientation = cnf.Orientation
-		setOrientation(env, w.view, cnf.Orientation)
+		if w.view != 0 {
+			setOrientation(env, w.view, cnf.Orientation)
+		}
 	}
 	if prev.NavigationColor != cnf.NavigationColor {
 		w.config.NavigationColor = cnf.NavigationColor
-		setNavigationColor(env, w.view, cnf.NavigationColor)
+		if w.view != 0 {
+			setNavigationColor(env, w.view, cnf.NavigationColor)
+		}
 	}
 	if prev.StatusColor != cnf.StatusColor {
 		w.config.StatusColor = cnf.StatusColor
-		setStatusColor(env, w.view, cnf.StatusColor)
+		if w.view != 0 {
+			setStatusColor(env, w.view, cnf.StatusColor)
+		}
 	}
 	if prev.Mode != cnf.Mode {
 		switch cnf.Mode {
 		case Fullscreen:
-			callVoidMethod(env, w.view, gioView.setFullscreen, C.JNI_TRUE)
+			if w.view != 0 {
+				callVoidMethod(env, w.view, gioView.setFullscreen, C.JNI_TRUE)
+			}
 			w.config.Mode = Fullscreen
 		case Windowed:
-			callVoidMethod(env, w.view, gioView.setFullscreen, C.JNI_FALSE)
+			if w.view != 0 {
+				callVoidMethod(env, w.view, gioView.setFullscreen, C.JNI_FALSE)
+			}
 			w.config.Mode = Windowed
 		}
 	}
@@ -1478,6 +1514,9 @@ func (w *window) setConfig(env *C.JNIEnv, cnf Config) {
 func (w *window) Perform(system.Action) {}
 
 func (w *window) SetCursor(cursor pointer.Cursor) {
+	if w.view == 0 {
+		return
+	}
 	runInJVM(javaVM(), func(env *C.JNIEnv) {
 		setCursor(env, w.view, cursor)
 	})
