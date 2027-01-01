@@ -67,6 +67,8 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 	private final float scrollYScale;
 	private final AccessibilityManager accessManager;
 	private int keyboardHint;
+	private int barAppearance;
+	private int barAppearanceMask;
 
 	private long nhandle;
 
@@ -125,6 +127,11 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 			}
 		};
 		getHolder().addCallback(surfCallbacks);
+	}
+
+	@Override protected void onAttachedToWindow() {
+		super.onAttachedToWindow();
+		applyBarAppearance();
 	}
 
 	@Override public boolean onKeyDown(int keyCode, KeyEvent event) {
@@ -233,15 +240,24 @@ public final class GioView extends SurfaceView implements Choreographer.FrameCal
 			return;
 		}
 
-		WindowInsetsController insetsController = window.getInsetsController();
+		if (luminance > 128) {
+			barAppearance |= insetsMask;
+		} else {
+			barAppearance &= ~insetsMask;
+		}
+		barAppearanceMask |= insetsMask;
+		applyBarAppearance();
+	}
+
+	private void applyBarAppearance() {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || barAppearanceMask == 0) {
+			return;
+		}
+		WindowInsetsController insetsController = getWindowInsetsController();
 		if (insetsController == null) {
 			return;
 		}
-		if (luminance > 128) {
-			insetsController.setSystemBarsAppearance(insetsMask, insetsMask);
-		} else {
-			insetsController.setSystemBarsAppearance(0, insetsMask);
-		}
+		insetsController.setSystemBarsAppearance(barAppearance, barAppearanceMask);
 	}
 
 	private void setStatusColor(int color, int luminance) {
