@@ -559,15 +559,17 @@ func Java_org_gioui_GioView_onStartView(env *C.JNIEnv, class C.jclass, handle C.
 //export Java_org_gioui_GioView_onSurfaceDestroyed
 func Java_org_gioui_GioView_onSurfaceDestroyed(env *C.JNIEnv, class C.jclass, handle C.jlong) {
 	w := cgo.Handle(handle).Value().(*window)
-	w.win = nil
+	w.releaseWin()
 	w.visible = false
 }
 
 //export Java_org_gioui_GioView_onSurfaceChanged
 func Java_org_gioui_GioView_onSurfaceChanged(env *C.JNIEnv, class C.jclass, handle C.jlong, surf C.jobject) {
 	w := cgo.Handle(handle).Value().(*window)
+	w.releaseWin()
+	w.visible = false
 	w.win = C.ANativeWindow_fromSurface(env, surf)
-	if w.started {
+	if w.started && w.win != nil {
 		w.setVisible(env)
 	}
 }
@@ -819,7 +821,15 @@ func (w *window) semIDFor(virtID C.jint) input.SemanticID {
 	return input.SemanticID(virtID)
 }
 
+func (w *window) releaseWin() {
+	if w.win != nil {
+		C.ANativeWindow_release(w.win)
+		w.win = nil
+	}
+}
+
 func (w *window) detach(env *C.JNIEnv) {
+	w.releaseWin()
 	callVoidMethod(env, w.view, gioView.unregister)
 	w.processEvent(AndroidViewEvent{})
 	w.handle.Delete()
@@ -872,7 +882,7 @@ func (w *window) SetAnimating(anim bool) {
 }
 
 func (w *window) draw(env *C.JNIEnv, sync bool) {
-	if !w.visible {
+	if !w.visible || w.win == nil {
 		return
 	}
 	size := image.Pt(int(C.ANativeWindow_getWidth(w.win)), int(C.ANativeWindow_getHeight(w.win)))
