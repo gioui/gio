@@ -87,6 +87,7 @@ import (
 	"unsafe"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -304,14 +305,16 @@ func (w *window) ReadClipboard() {
 
 func (w *window) SetDropTypes([]string) {}
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	u16 := utf16.Encode([]rune(string(c.data)))
-	chars := (*C.unichar)(unsafe.Pointer(unsafe.SliceData(u16)))
-	var sens C.int
-	if c.sensitive {
-		sens = 1
-	}
-	C.writeClipboard(chars, C.NSUInteger(len(u16)), sens)
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	w.w.readClipboardText(c, func(text string) {
+		u16 := utf16.Encode([]rune(text))
+		chars := (*C.unichar)(unsafe.Pointer(unsafe.SliceData(u16)))
+		var sens C.int
+		if c.Sensitive {
+			sens = 1
+		}
+		C.writeClipboard(chars, C.NSUInteger(len(u16)), sens)
+	})
 }
 
 func (w *window) Configure([]Option) {

@@ -83,8 +83,9 @@ type pointerFilter struct {
 	// min and max horizontal/vertical scroll
 	scrollX, scrollY pointer.ScrollRange
 
-	sourceMimes []string
-	targetMimes []string
+	sourceMimes  []string
+	targetMimes  []string
+	allClipboard bool
 }
 
 type areaOp struct {
@@ -303,6 +304,10 @@ func (p *pointerFilter) Add(f event.Filter) {
 		}
 		p.sourceMimes = append(p.sourceMimes, f.Type)
 	case transfer.TargetFilter:
+		if f.Type == "" {
+			p.allClipboard = true
+			return
+		}
 		if slices.Contains(p.targetMimes, f.Type) {
 			return
 		}
@@ -329,8 +334,8 @@ func (p *pointerFilter) Matches(e event.Event) bool {
 	case *pendingDrop:
 		return e.Open != nil && p.acceptsAny(e.types)
 	case transfer.TargetEvent:
-		if e.Method == transfer.Clipboard && len(e.Types) == 0 {
-			return len(p.targetMimes) > 0
+		if e.Method == transfer.Clipboard && (p.allClipboard || len(e.Types) == 0 && len(p.targetMimes) > 0) {
+			return true
 		}
 		return p.acceptsAny(e.Types)
 	}
@@ -356,6 +361,7 @@ func (p *pointerFilter) Merge(p2 pointerFilter) {
 		}
 	}
 	p.targetMimes = append(p.targetMimes, p2.targetMimes...)
+	p.allClipboard = p.allClipboard || p2.allClipboard
 }
 
 // clampScroll splits a scroll distance in the remaining scroll and the

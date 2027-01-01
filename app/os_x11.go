@@ -38,6 +38,7 @@ import (
 	"unsafe"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -107,7 +108,10 @@ type x11Window struct {
 
 	pointerBtns pointer.Buttons
 
-	clipboard clipboardContent
+	clipboard struct {
+		data      []byte
+		sensitive bool
+	}
 	cursor    pointer.Cursor
 	config    Config
 	closing   *ClosingEvent
@@ -161,10 +165,13 @@ func (w *x11Window) ReadClipboard() {
 
 func (w *x11Window) SetDropTypes([]string) {}
 
-func (w *x11Window) WriteClipboard(c clipboardContent) {
-	w.clipboard = c
-	C.XSetSelectionOwner(w.x, w.atoms.clipboard, w.xw, C.CurrentTime)
-	C.XSetSelectionOwner(w.x, w.atoms.primary, w.xw, C.CurrentTime)
+func (w *x11Window) WriteClipboard(c clipboard.WriteCmd) {
+	w.w.readClipboardText(c, func(text string) {
+		w.clipboard.data = []byte(text)
+		w.clipboard.sensitive = c.Sensitive
+		C.XSetSelectionOwner(w.x, w.atoms.clipboard, w.xw, C.CurrentTime)
+		C.XSetSelectionOwner(w.x, w.atoms.primary, w.xw, C.CurrentTime)
+	})
 }
 
 func (w *x11Window) Configure(options []Option) {

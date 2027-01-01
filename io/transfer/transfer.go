@@ -21,8 +21,10 @@ import (
 
 // SourceFilter filters for [InitiateSourceEvent], [SourceEvent], and [CancelEvent].
 // Use multiple filters to offer multiple types.
+// Clipboard sources need not register an input area with [event.Op].
 type SourceFilter struct {
-	// Target is a tag included in a previous event.Op.
+	// Target is a tag included in a previous event.Op for drags or
+	// clipboard.WriteCmd for clipboard copies.
 	Target event.Tag
 	// Type is the MIME type supported by this source.
 	Type string
@@ -34,7 +36,8 @@ type SourceFilter struct {
 type TargetFilter struct {
 	// Target is the tag passed to event.Op for drops or clipboard.ReadCmd for pastes.
 	Target event.Tag
-	// Type is the MIME type accepted by this target.
+	// Type is the MIME type accepted by this target. Leave it empty to
+	// receive all clipboard offers. Drops always require a matching type.
 	Type string
 }
 
@@ -43,8 +46,8 @@ type InitiateSourceEvent struct{}
 
 func (InitiateSourceEvent) ImplementsEvent() {}
 
-// SourceEvent is sent to a drag source when the drop target requests
-// the transfer data.
+// SourceEvent is sent to a data source when a drop target or clipboard reader
+// requests the transfer data.
 type SourceEvent struct {
 	// Type is the MIME type of the requested data.
 	Type string
@@ -62,8 +65,8 @@ type InitiateTargetEvent struct{}
 
 func (InitiateTargetEvent) ImplementsEvent() {}
 
-// CancelEvent is sent to data sources and targets to cancel the
-// effects of an InitiateSourceEvent or InitiateTargetEvent.
+// CancelEvent ends a drag for a source or target, or tells a clipboard
+// source that the platform no longer needs it.
 type CancelEvent struct{}
 
 func (CancelEvent) ImplementsEvent() {}
@@ -85,12 +88,13 @@ type TargetEvent struct {
 	// Position is the drop location in window coordinates.
 	// It is only meaningful when Method is Drop.
 	Position f32.Point
-	// Types lists the MIME types available to this target.
+	// Types lists the available MIME types. An empty list indicates that
+	// the clipboard is empty or could not be read.
 	Types []string
 	// Open returns a reader for mime, or nil if mime is unavailable.
 	// Call Open at most once, in the frame that receives the event.
 	// The caller must close the returned reader.
-	// For [Drop], read and close the reader in a separate goroutine.
+	// Read and close the returned reader in a separate goroutine.
 	// For file drops of type "text/uri-list", the reader returns file URIs
 	// separated by newlines, not the contents of the files.
 	Open func(mime string) io.ReadCloser

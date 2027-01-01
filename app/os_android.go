@@ -139,6 +139,7 @@ import (
 	"gioui.org/op"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -1401,15 +1402,17 @@ func newWindow(window *callbacks, options []Option) {
 
 func (w *window) SetDropTypes([]string) {}
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	runInJVM(javaVM(), func(env *C.JNIEnv) {
-		jstr := javaString(env, string(c.data))
-		jsensitive := jvalue(C.JNI_FALSE)
-		if c.sensitive {
-			jsensitive = jvalue(C.JNI_TRUE)
-		}
-		callStaticVoidMethod(env, android.gioCls, android.mwriteClipboard,
-			jvalue(android.appCtx), jvalue(jstr), jsensitive)
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	w.callbacks.readClipboardText(c, func(text string) {
+		runInJVM(javaVM(), func(env *C.JNIEnv) {
+			jstr := javaString(env, text)
+			jsensitive := jvalue(C.JNI_FALSE)
+			if c.Sensitive {
+				jsensitive = jvalue(C.JNI_TRUE)
+			}
+			callStaticVoidMethod(env, android.gioCls, android.mwriteClipboard,
+				jvalue(android.appCtx), jvalue(jstr), jsensitive)
+		})
 	})
 }
 

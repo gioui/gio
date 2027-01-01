@@ -201,24 +201,33 @@ func (reader *pasteReader) Close() error {
 }
 
 func TestEditorPaste(test *testing.T) {
-	const mime = "application/text"
+	const mime = "text/plain"
 	shaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
 	for _, scenario := range []struct {
 		name       string
 		readOnly   bool
+		empty      bool
 		want       string
 		wantClosed bool
 	}{
 		{name: "paste", want: "hello", wantClosed: true},
+		{name: "empty clipboard", empty: true, want: "selected"},
 		{name: "read-only before response", readOnly: true, wantClosed: false},
 	} {
 		test.Run(scenario.name, func(test *testing.T) {
 			var editor Editor
 			var router input.Router
+			invalidated := make(chan struct{}, 1)
 			context := layout.Context{
 				Source:      router.Source(),
 				Ops:         new(op.Ops),
 				Constraints: layout.Exact(image.Pt(100, 50)),
+				Invalidate: func() {
+					select {
+					case invalidated <- struct{}{}:
+					default:
+					}
+				},
 			}
 			frame := func() {
 				context.Ops.Reset()
@@ -241,9 +250,20 @@ func TestEditorPaste(test *testing.T) {
 				test.Fatal("paste did not request the clipboard")
 			}
 			editor.ReadOnly = scenario.readOnly
+			if scenario.empty {
+				editor.SetText("selected")
+				editor.SetCaret(0, len("selected"))
+				router.Queue(transfer.TargetEvent{Method: transfer.Clipboard})
+				frame()
+				if editor.Text() != scenario.want || editor.SelectedText() != scenario.want {
+					test.Fatal("empty clipboard changed the selection")
+				}
+				return
+			}
 			reader := &pasteReader{Reader: bytes.NewReader([]byte("hello"))}
 			router.Queue(transfer.TargetEvent{
-				Types: []string{mime},
+				Method: transfer.Clipboard,
+				Types:  []string{mime},
 				Open: func(requested string) io.ReadCloser {
 					if scenario.readOnly || requested != mime {
 						test.Fatalf("unexpected request for %q", requested)
@@ -252,6 +272,10 @@ func TestEditorPaste(test *testing.T) {
 				},
 			})
 			frame()
+			if !scenario.readOnly {
+				<-invalidated
+				frame()
+			}
 			if got := editor.Text(); got != scenario.want || reader.closed != scenario.wantClosed {
 				test.Fatalf("text = %q, closed = %v", got, reader.closed)
 			}
@@ -259,6 +283,135 @@ func TestEditorPaste(test *testing.T) {
 				test.Fatal("clipboard filter registered the editor as a drop target")
 			}
 		})
+	}
+}
+
+type copyBuffer struct {
+	bytes.Buffer
+	done chan struct{}
+}
+
+func (b *copyBuffer) Close() error {
+	close(b.done)
+	return nil
+}
+
+func TestEditorCopy(test *testing.T) {
+	const mime = "text/plain"
+	shaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	var editor Editor
+	editor.SetText("hello world")
+	editor.SetCaret(0, 5)
+	var router input.Router
+	context := layout.Context{
+		Source:      router.Source(),
+		Ops:         new(op.Ops),
+		Constraints: layout.Exact(image.Pt(100, 50)),
+	}
+	frame := func() {
+		context.Ops.Reset()
+		editor.Layout(
+			context,
+			shaper,
+			font.Font{},
+			unit.Sp(12),
+			op.CallOp{},
+			op.CallOp{},
+		)
+		router.Frame(context.Ops)
+	}
+	frame()
+	context.Execute(key.FocusCmd{Tag: &editor})
+	frame()
+	router.Queue(key.Event{Name: "C", State: key.Press, Modifiers: key.ModShortcut})
+	frame()
+	write, ok := router.WriteClipboard()
+	if !ok {
+		test.Fatal("copy did not request clipboard ownership")
+	}
+	if len(write.Types) != 1 || write.Types[0] != mime {
+		test.Fatalf("got types %v, want [%s]", write.Types, mime)
+	}
+	editor.SetText("replaced")
+	router.Frame(nil)
+	buf := &copyBuffer{done: make(chan struct{})}
+	router.Queue(input.TransferRequestEvent{
+		Target: write.Tag,
+		Type:   mime,
+		Open:   func() io.WriteCloser { return buf },
+	})
+	select {
+	case <-buf.done:
+	case <-time.After(2 * time.Second):
+		test.Fatal("clipboard request depended on editor layout")
+	}
+	if got := buf.String(); got != "hello" {
+		test.Fatalf("copied %q, want hello", got)
+	}
+	if !router.EndClipboard() {
+		test.Fatal("expected active clipboard ownership")
+	}
+	discarded := false
+	router.Queue(input.TransferRequestEvent{
+		Target:  write.Tag,
+		Type:    mime,
+		Discard: func() { discarded = true },
+	})
+	if !discarded {
+		test.Fatal("clipboard request survived cancellation")
+	}
+}
+
+func TestEditorPasteOrder(test *testing.T) {
+	var editor Editor
+	var router input.Router
+	invalidated := make(chan struct{}, 2)
+	context := layout.Context{
+		Source:      router.Source(),
+		Ops:         new(op.Ops),
+		Constraints: layout.Exact(image.Pt(100, 50)),
+		Invalidate:  func() { invalidated <- struct{}{} },
+	}
+	shaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	frame := func() {
+		context.Ops.Reset()
+		editor.Layout(context, shaper, font.Font{}, unit.Sp(12), op.CallOp{}, op.CallOp{})
+		router.Frame(context.Ops)
+	}
+	frame()
+	context.Execute(key.FocusCmd{Tag: &editor})
+	frame()
+	paste := key.Event{Name: "V", State: key.Press, Modifiers: key.ModShortcut}
+	router.Queue(paste, paste)
+	frame()
+	first, release := io.Pipe()
+	defer release.Close()
+	reads := 0
+	router.Queue(transfer.TargetEvent{
+		Types: []string{"text/plain"},
+		Open: func(string) io.ReadCloser {
+			reads++
+			if reads == 1 {
+				return first
+			}
+			return io.NopCloser(bytes.NewBufferString("second"))
+		},
+	})
+	frame()
+	if reads != 2 {
+		test.Fatalf("got %d reads, want 2", reads)
+	}
+	<-invalidated
+	frame()
+	if editor.Text() != "" {
+		test.Fatal("second paste overtook the first")
+	}
+	io.WriteString(release, "first")
+	release.Close()
+	<-invalidated
+	frame()
+	if got := editor.Text(); got != "firstsecond" {
+		test.Fatalf("pasted %q, want firstsecond", got)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"gioui.org/internal/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -437,14 +438,16 @@ func (w *window) ReadClipboard() {
 	w.ProcessEvent(clipboardEvent(content))
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	cstr := stringToNSString(string(c.data))
-	defer C.CFRelease(cstr)
-	var sens C.int
-	if c.sensitive {
-		sens = 1
-	}
-	C.writeClipboard(cstr, sens)
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	w.w.readClipboardText(c, func(text string) {
+		cstr := stringToNSString(text)
+		defer C.CFRelease(cstr)
+		var sens C.int
+		if c.Sensitive {
+			sens = 1
+		}
+		C.writeClipboard(cstr, sens)
+	})
 }
 
 func (w *window) updateWindowMode() {

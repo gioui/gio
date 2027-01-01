@@ -72,7 +72,7 @@ type TransferOfferEvent struct {
 
 func (TransferOfferEvent) ImplementsEvent() {}
 
-// TransferRequestEvent requests drag data of Type from Target.
+// TransferRequestEvent requests drag or clipboard data of Type from Target.
 // Open is called at most once when the source claims the transfer.
 // The router calls Discard, if set, for unclaimed requests.
 type TransferRequestEvent struct {
@@ -132,6 +132,14 @@ type pendingSource struct {
 
 func (q *Router) queueSourceRequest(req TransferRequestEvent) {
 	src := &pendingSource{TransferRequestEvent: req}
+	if text, ok := req.Target.(*clipboardText); ok {
+		if q.lastState().clipboardState.owner == text && req.Type == "text/plain" {
+			go text.send(src.take())
+		} else {
+			src.discard()
+		}
+		return
+	}
 	q.processEvent(src, false)
 	if src.Open != nil {
 		q.dnd.sources = append(q.dnd.sources, src)
@@ -743,7 +751,7 @@ func (q *Router) executeCommand(c Command) stateChange {
 	case key.SnippetCmd:
 		state.keyState = q.key.queue.setSnippet(state.keyState, req)
 	case clipboard.WriteCmd:
-		q.cqueue.ProcessWriteClipboard(req)
+		state.clipboardState, evts = q.cqueue.ProcessWriteClipboard(state.clipboardState, req)
 	case clipboard.ReadCmd:
 		state.clipboardState = q.cqueue.ProcessReadClipboard(state.clipboardState, req.Tag)
 	case pointer.GrabCmd:
@@ -965,9 +973,26 @@ func (q *Router) DiscardTransfers() {
 	q.dnd.drops = nil
 }
 
+// EndClipboard ends clipboard ownership and notifies the owner with a CancelEvent.
+// It returns false if no clipboard source is active.
+func (q *Router) EndClipboard() bool {
+	state := q.lastState().clipboardState
+	if state.owner == nil {
+		return false
+	}
+	for index := range q.changes {
+		q.changes[index].state.clipboardState.owner = nil
+	}
+	q.cqueue.write = clipboard.WriteCmd{}
+	current := &q.changes[0]
+	current.events = state.cancel(current.events)
+	return true
+}
+
 // CloseTransfers releases data that has not been claimed when a window closes.
 func (q *Router) CloseTransfers() {
 	q.EndDrag()
+	q.EndClipboard()
 	q.DiscardTransfers()
 }
 
@@ -998,16 +1023,9 @@ func (q *Router) TextInputHint() (key.InputHint, bool) {
 	return q.key.queue.InputHint(q.handlers, q.state().keyState)
 }
 
-// WriteClipboard returns the most recent content to be copied
-// to the clipboard, if any.
-func (q *Router) WriteClipboard() (mime string, content []byte, ok bool) {
+// WriteClipboard returns the most recent clipboard ownership request, if any.
+func (q *Router) WriteClipboard() (clipboard.WriteCmd, bool) {
 	return q.cqueue.WriteClipboard()
-}
-
-// ClipboardSensitive reports whether the content most recently returned by
-// WriteClipboard is marked as sensitive, see [clipboard.WriteCmd].
-func (q *Router) ClipboardSensitive() bool {
-	return q.cqueue.sensitive
 }
 
 // ClipboardRequested reports if any new handler is waiting

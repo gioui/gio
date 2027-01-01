@@ -16,6 +16,7 @@ import (
 	"gioui.org/op"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -866,14 +867,14 @@ func (w *window) ReadClipboard() {
 
 func (w *window) SetDropTypes([]string) {}
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	if w.clipboard.IsUndefined() {
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	if !w.clipboard.Truthy() || !w.clipboard.Get("writeText").Truthy() {
+		w.w.ClipboardEnded()
 		return
 	}
-	if w.clipboard.Get("writeText").IsUndefined() {
-		return
-	}
-	w.clipboard.Call("writeText", string(c.data))
+	w.w.readClipboardText(c, func(text string) {
+		w.clipboard.Call("writeText", text)
+	})
 }
 
 func (w *window) Configure(options []Option) {

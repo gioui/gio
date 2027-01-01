@@ -24,6 +24,7 @@ import (
 	"gioui.org/app/internal/xkb"
 	"gioui.org/f32"
 	"gioui.org/internal/fling"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -149,7 +150,7 @@ type wlSeat struct {
 type wlDataSource struct {
 	source    *C.struct_wl_data_source
 	seat      *wlSeat
-	clipboard clipboardContent
+	clipboard clipboard.WriteCmd
 	window    *callbacks
 	target    event.Tag
 }
@@ -390,7 +391,7 @@ func newWLWindow(callbacks *callbacks, options []Option) error {
 	return nil
 }
 
-func (d *wlDisplay) writeClipboard(content clipboardContent) error {
+func (d *wlDisplay) writeClipboard(content clipboard.WriteCmd) error {
 	s := d.seat
 	if s == nil {
 		return nil
@@ -405,7 +406,7 @@ func (d *wlDisplay) writeClipboard(content clipboardContent) error {
 	var mimes []string
 	// The hint is offered before the content, like the markers on the
 	// other platforms.
-	if content.sensitive {
+	if content.Sensitive {
 		mimes = append(mimes, passwordManagerHintType)
 	}
 	mimes = append(mimes, clipboardMimeTypes...)
@@ -1309,8 +1310,10 @@ func (w *window) ReadClipboard() {
 	}()
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	w.disp.writeClipboard(c)
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	w.w.readClipboardText(c, func(text string) {
+		w.disp.writeClipboard(clipboard.WriteCmd{Text: text, Sensitive: c.Sensitive})
+	})
 }
 
 func (w *window) Configure(options []Option) {
@@ -2089,10 +2092,10 @@ func gio_onDataSourceSend(data unsafe.Pointer, source *C.struct_wl_data_source, 
 		})
 		return
 	}
-	content := src.clipboard.data
+	content := []byte(src.clipboard.Text)
 	if typ == passwordManagerHintType {
 		content = nil
-		if src.clipboard.sensitive {
+		if src.clipboard.Sensitive {
 			content = []byte(passwordManagerHintValue)
 		}
 	}

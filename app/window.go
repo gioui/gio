@@ -125,7 +125,8 @@ type eventSummary struct {
 }
 
 type callbacks struct {
-	w *Window
+	w         *Window
+	clipboard *textClipboardWriter
 }
 
 func decoHeightOpt(h unit.Dp) Option {
@@ -274,12 +275,8 @@ func (w *Window) updateState() {
 	if hint, ok := q.TextInputHint(); ok {
 		w.driver.SetInputHint(hint)
 	}
-	if mime, txt, ok := q.WriteClipboard(); ok {
-		w.driver.WriteClipboard(clipboardContent{
-			mime:      mime,
-			data:      txt,
-			sensitive: q.ClipboardSensitive(),
-		})
+	if write, ok := q.WriteClipboard(); ok {
+		w.driver.WriteClipboard(write)
 	}
 	if q.ClipboardRequested() {
 		w.driver.ReadClipboard()
@@ -439,7 +436,17 @@ func (c *callbacks) DragEnded() {
 	}
 }
 
+func (c *callbacks) ClipboardEnded() {
+	c.clipboard = nil
+	if c.w.queue.EndClipboard() && c.w.driver != nil {
+		c.Invalidate()
+	}
+}
+
 func (c *callbacks) ProcessEvent(e event.Event) bool {
+	if _, destroyed := e.(DestroyEvent); destroyed {
+		c.clipboard = nil
+	}
 	return c.w.processEvent(e)
 }
 
@@ -650,7 +657,11 @@ func (c *callbacks) Invalidate() {
 }
 
 func (c *callbacks) nextEvent() (event.Event, bool) {
-	return c.w.nextEvent()
+	evt, ok := c.w.nextEvent()
+	if !ok && c.clipboard != nil {
+		c.finishClipboardWrite()
+	}
+	return evt, ok
 }
 
 func (w *Window) nextEvent() (event.Event, bool) {
@@ -876,7 +887,7 @@ func (w *Window) init() {
 	w.decorations.height = decoHeight
 	w.imeState.compose = key.Range{Start: -1, End: -1}
 	w.semantic.ids = make(map[input.SemanticID]input.SemanticNode)
-	newWindow(&callbacks{w}, options)
+	newWindow(&callbacks{w: w}, options)
 	for _, acts := range w.initialActions {
 		w.Perform(acts)
 	}

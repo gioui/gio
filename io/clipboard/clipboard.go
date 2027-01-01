@@ -2,17 +2,18 @@
 
 package clipboard
 
-import (
-	"io"
+import "gioui.org/io/event"
 
-	"gioui.org/io/event"
-)
-
-// WriteCmd copies Text to the clipboard.
+// WriteCmd copies Text or offers data on demand through Tag.
+// For an on-demand copy, leave Text empty and specify Tag and Types.
+// Handle [gioui.org/io/transfer.SourceEvent] with a matching
+// [gioui.org/io/transfer.SourceFilter] until [gioui.org/io/transfer.CancelEvent]
+// signals that the platform no longer needs the source.
 type WriteCmd struct {
-	Type string
-	Data io.ReadCloser
-	// Sensitive marks Data as a secret, such as a password. Where the
+	Text  string
+	Tag   event.Tag
+	Types []string
+	// Sensitive marks the offered content as a secret, such as a password. Where the
 	// platform has a convention for it, the clipboard content is marked so
 	// that clipboard managers and system features do not keep or show it:
 	//
@@ -38,8 +39,8 @@ type WriteCmd struct {
 	Sensitive bool
 }
 
-// ReadCmd requests the text of the clipboard, delivered to
-// the handler through an [io/transfer.TargetEvent].
+// ReadCmd requests the available clipboard formats, delivered to
+// Tag in a [gioui.org/io/transfer.TargetEvent].
 type ReadCmd struct {
 	Tag event.Tag
 }

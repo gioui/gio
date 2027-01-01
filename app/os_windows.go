@@ -36,6 +36,7 @@ import (
 	gowindows "golang.org/x/sys/windows"
 
 	"gioui.org/f32"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -72,7 +73,7 @@ type window struct {
 	// Clipboard work waiting for another program to close the clipboard.
 	clipboard struct {
 		read  bool
-		write *clipboardContent
+		write *clipboard.WriteCmd
 		tries int
 	}
 
@@ -1404,7 +1405,7 @@ func (w *window) flushClipboard() {
 	var content string
 	if err == nil {
 		if c := w.clipboard.write; c != nil {
-			w.writeClipboard(string(c.data), c.sensitive)
+			w.writeClipboard(c.Text, c.Sensitive)
 		}
 		if w.clipboard.read {
 			content, _ = w.readClipboard()
@@ -1519,9 +1520,11 @@ func (w *window) Configure(options []Option) {
 	}
 }
 
-func (w *window) WriteClipboard(c clipboardContent) {
-	w.clipboard.write = &c
-	w.flushClipboard()
+func (w *window) WriteClipboard(c clipboard.WriteCmd) {
+	w.w.readClipboardText(c, func(text string) {
+		w.clipboard.write = &clipboard.WriteCmd{Text: text, Sensitive: c.Sensitive}
+		w.flushClipboard()
+	})
 }
 
 func (w *window) writeClipboard(s string, sensitive bool) error {
